@@ -1,0 +1,22 @@
+[package]
+name = "harmonia"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+bytes = "1.12.2"
+chacha20poly1305 = "0.11.0"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+data-encoding = "2.11.1"
+futures = "0.3.34"
+iced = { version = "0.14", features = ["tokio"] }
+iroh = "1"
+iroh-gossip = "0.103"
+n0-future = "0.3.2"
+postcard = { version = "1", features = ["use-std"] }
+rand = "0.10.5"
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
