@@ -129,7 +129,7 @@ pub fn worker() -> impl Stream<Item = Event> {
 
 pub fn worker_with(opts: NetOptions) -> impl Stream<Item = Event> {
     stream::channel(256, async move |out: mpsc::Sender<Event>| {
-        run(out, opts).await
+        run(out, opts).await;
     })
 }
 

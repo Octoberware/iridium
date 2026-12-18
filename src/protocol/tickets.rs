@@ -23,7 +23,7 @@ pub struct Ticket {
 }
 
 impl Ticket {
-    pub fn new(name: String, topic: TopicId, key: RoomKey, peers: Vec<EndpointAddr>) -> Self {
+    pub const fn new(name: String, topic: TopicId, key: RoomKey, peers: Vec<EndpointAddr>) -> Self {
         Self {
             version: TICKET_VERSION,
             name,
@@ -66,8 +66,7 @@ impl FromStr for Ticket {
         let bytes = data_encoding::BASE32_NOPAD
             .decode(body.to_ascii_uppercase().as_bytes())
             .map_err(|e| TicketError(e.to_string()))?;
-        let ticket: Ticket =
-            postcard::from_bytes(&bytes).map_err(|e| TicketError(e.to_string()))?;
+        let ticket: Self = postcard::from_bytes(&bytes).map_err(|e| TicketError(e.to_string()))?;
         if ticket.version != TICKET_VERSION {
             return Err(TicketError(format!(
                 "unsupported version {}",

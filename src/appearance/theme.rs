@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use iced::{Color, Font, Theme, font};
 
-/// The raw palette from https://github.com/morhetz/gruvbox
+/// The raw palette from <https://github.com/morhetz/gruvbox>
 #[allow(dead_code)]
 pub mod gruvbox {
     use iced::Color;

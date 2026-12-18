@@ -14,10 +14,10 @@
 //! * The topic id is bound as associated data, so a message can't be replayed
 //!   into a different room that happens to share a key.
 
-pub(crate) mod messages;
-pub(crate) mod room_keys;
-pub(crate) mod tickets;
+pub mod messages;
+pub mod room_keys;
+pub mod tickets;
 
-pub(crate) use messages::Payload;
-pub(crate) use room_keys::RoomKey;
-pub(crate) use tickets::Ticket;
+pub use messages::Payload;
+pub use room_keys::RoomKey;
+pub use tickets::Ticket;

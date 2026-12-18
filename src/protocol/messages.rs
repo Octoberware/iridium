@@ -86,8 +86,7 @@ pub fn encode(secret: &SecretKey, key: &RoomKey, topic: &TopicId, payload: Paylo
         payload,
         sent_at_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or_default(),
+            .map_or_default(|d| u64::try_from(d.as_millis()).expect("")),
         nonce: rand::random(),
     };
     let data = postcard::to_stdvec(&envelope).expect("serialize envelope");

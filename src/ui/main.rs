@@ -69,7 +69,7 @@ fn sidebar<'a>(app: &'a App, me: &EndpointId) -> Element<'a, Message> {
     let rooms = app.rooms.iter().fold(column![].spacing(1), |col, room| {
         let open = app.is_visible(room.id);
         let focused = focused_room == Some(room.id);
-        // "@" when someone mentioned you, else a dot for plain unread.
+        // "@" when someone mentioned you, else a dot for plain unread
         let indicator: Element<'_, Message> = if room.highlights > 0 {
             text("@")
                 .size(12)

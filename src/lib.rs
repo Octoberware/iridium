@@ -24,6 +24,9 @@ pub fn init_logging() {
         .init();
 }
 
+/// # Errors
+///
+/// Will return an error if any iced setup fails
 pub fn run() -> iced::Result {
     let [regular, bold, italic, bold_italic] = appearance::theme::FONT_BYTES;
 
