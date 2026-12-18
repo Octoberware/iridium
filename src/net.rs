@@ -283,7 +283,7 @@ impl Node {
                         } else {
                             Payload::Chat { text, mentions }
                         }
-                    });
+                    })?;
                 state.sender.broadcast(wire).await.context("broadcast")?;
             }
             Command::SetNickname(name) => {
@@ -294,7 +294,7 @@ impl Node {
                         &state.key,
                         room,
                         Payload::Hello { name: name.clone() },
-                    );
+                    )?;
                     state.sender.broadcast(hello).await.context("broadcast")?;
                 }
             }
@@ -313,7 +313,7 @@ impl Node {
                 let ticket = Ticket::new(state.name.clone(), room, state.key.clone(), peers);
                 let event = Event::Invite {
                     room,
-                    ticket: ticket.to_string(),
+                    ticket: ticket.to_text()?,
                 };
                 emit(&mut self.out, event).await;
             }
@@ -327,8 +327,11 @@ impl Node {
                     );
                     // Unsubscribing tears down the topic immediately, which can
                     // drop the goodbye before it is sent; linger briefly first.
+                    // If the goodbye can't be encoded, leave without it.
                     tokio::spawn(async move {
-                        let _ = state.sender.broadcast(bye).await;
+                        if let Ok(bye) = bye {
+                            let _ = state.sender.broadcast(bye).await;
+                        }
                         tokio::time::sleep(BYE_GRACE).await;
                         state.task.abort(); // drops the receiver; with the sender, that unsubscribes
                     });
@@ -398,7 +401,9 @@ impl Node {
                 &room,
                 Payload::Bye,
             );
-            let _ = state.sender.broadcast(bye).await;
+            if let Ok(bye) = bye {
+                let _ = state.sender.broadcast(bye).await;
+            }
             leaving.push(state);
         }
         if !leaving.is_empty() {
@@ -431,7 +436,15 @@ impl RoomCtx {
                 name: self.nickname.borrow().clone(),
             },
         );
-        if let Err(e) = self.sender.broadcast(hello).await {
+        let sent = match hello {
+            Ok(hello) => self
+                .sender
+                .broadcast(hello)
+                .await
+                .map_err(anyhow::Error::from),
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = sent {
             tracing::warn!("announce failed: {e}");
         }
     }

@@ -761,7 +761,6 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use crate::app;
     use std::time::SystemTime;
 
     use iroh::SecretKey;
@@ -819,7 +818,8 @@ mod tests {
     }
 
     fn draft(app: &App, room: RoomId) -> String {
-        app.room(&room).map_or_default(|r| r.draft.clone())
+        app.room(&room)
+            .map_or_else(String::new, |r| r.draft.clone())
     }
 
     fn sent_mentions(rx: &mut mpsc::Receiver<net::Command>) -> Vec<EndpointId> {
@@ -892,7 +892,7 @@ mod tests {
         member(&mut app, room, "ana");
         type_draft(&mut app, room, "@a");
         let _ = app.update(Message::CompletionKey(CompletionKey::Dismiss));
-        assert_eq!(app.suggestions(room), [] as [app::Suggestion; 0]);
+        assert_eq!(app.suggestions(room), Vec::<Suggestion>::new());
         type_draft(&mut app, room, "@an");
         assert_eq!(app.suggestions(room).len(), 1);
     }

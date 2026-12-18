@@ -34,12 +34,17 @@ impl Ticket {
     }
 }
 
-impl fmt::Display for Ticket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let bytes = postcard::to_stdvec(self).expect("serialize ticket");
+impl Ticket {
+    /// The ticket as text people can paste: `chat` + lowercase base32.
+    ///
+    /// This is a method rather than a `Display` impl because serializing can
+    /// (in theory) fail, and `Display` has no way to report that: an error
+    /// there makes `to_string()` panic.
+    pub fn to_text(&self) -> Result<String, TicketError> {
+        let bytes = postcard::to_stdvec(self).map_err(|e| TicketError(e.to_string()))?;
         let mut text = data_encoding::BASE32_NOPAD.encode(&bytes);
         text.make_ascii_lowercase();
-        write!(f, "{TICKET_PREFIX}{text}")
+        Ok(format!("{TICKET_PREFIX}{text}"))
     }
 }
 

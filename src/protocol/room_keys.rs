@@ -14,7 +14,9 @@ impl RoomKey {
     }
 
     pub(crate) fn cipher(&self) -> XChaCha20Poly1305 {
-        XChaCha20Poly1305::new_from_slice(&self.0).expect("key is 32 bytes")
+        // Built from the fixed-size array, so the key length can't be wrong
+        // (unlike `new_from_slice`, which has to check it at runtime).
+        XChaCha20Poly1305::new(&self.0.into())
     }
 }
 

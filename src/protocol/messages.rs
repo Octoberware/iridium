@@ -68,6 +68,25 @@ pub enum DecodeError {
     BadSignature,
 }
 
+/// Why a message couldn't be turned into bytes. Neither should happen for
+/// in-memory data, but they are reported rather than panicking.
+#[derive(Debug)]
+pub enum EncodeError {
+    Serialize(postcard::Error),
+    Encrypt,
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Serialize(e) => write!(f, "could not serialize message: {e}"),
+            Self::Encrypt => write!(f, "could not encrypt message"),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -81,22 +100,29 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-pub fn encode(secret: &SecretKey, key: &RoomKey, topic: &TopicId, payload: Payload) -> Bytes {
+pub fn encode(
+    secret: &SecretKey,
+    key: &RoomKey,
+    topic: &TopicId,
+    payload: Payload,
+) -> Result<Bytes, EncodeError> {
     let envelope = Envelope {
         payload,
         sent_at_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or_default(|d| u64::try_from(d.as_millis()).expect("")),
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or_default(),
         nonce: rand::random(),
     };
-    let data = postcard::to_stdvec(&envelope).expect("serialize envelope");
+    let data = postcard::to_stdvec(&envelope).map_err(EncodeError::Serialize)?;
     let signature = secret.sign(&data).to_bytes().to_vec();
     let signed = Signed {
         from: secret.public(),
         data,
         signature,
     };
-    let plaintext = postcard::to_stdvec(&signed).expect("serialize signed message");
+    let plaintext = postcard::to_stdvec(&signed).map_err(EncodeError::Serialize)?;
 
     let nonce_bytes: [u8; NONCE_LEN] = rand::random();
     let ciphertext = key
@@ -108,24 +134,22 @@ pub fn encode(secret: &SecretKey, key: &RoomKey, topic: &TopicId, payload: Paylo
                 aad: topic.as_bytes(),
             },
         )
-        .expect("encryption cannot fail for in-memory buffers");
+        .map_err(|_| EncodeError::Encrypt)?;
 
-    let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    let mut out = Vec::with_capacity(NONCE_LEN.saturating_add(ciphertext.len()));
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ciphertext);
-    out.into()
+    Ok(out.into())
 }
 
 pub fn decode(key: &RoomKey, topic: &TopicId, bytes: &[u8]) -> Result<Incoming, DecodeError> {
-    if bytes.len() < NONCE_LEN {
-        return Err(DecodeError::TooShort);
-    }
-    let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
-    let nonce: [u8; NONCE_LEN] = nonce.try_into().expect("split at NONCE_LEN");
+    let (nonce, ciphertext) = bytes
+        .split_first_chunk::<NONCE_LEN>()
+        .ok_or(DecodeError::TooShort)?;
     let plaintext = key
         .cipher()
         .decrypt(
-            &XNonce::from(nonce),
+            &XNonce::from(*nonce),
             AeadPayload {
                 msg: ciphertext,
                 aad: topic.as_bytes(),
@@ -148,7 +172,10 @@ pub fn decode(key: &RoomKey, topic: &TopicId, bytes: &[u8]) -> Result<Incoming, 
     Ok(Incoming {
         from: signed.from,
         payload: envelope.payload,
-        sent_at: UNIX_EPOCH + Duration::from_millis(envelope.sent_at_ms),
+        // A timestamp too far in the future to represent falls back to the epoch.
+        sent_at: UNIX_EPOCH
+            .checked_add(Duration::from_millis(envelope.sent_at_ms))
+            .unwrap_or(UNIX_EPOCH),
     })
 }
 
@@ -174,7 +201,7 @@ mod tests {
             text: "hi @ana".into(),
             mentions: vec![mentioned],
         };
-        let wire = encode(&me, &key, &t, chat.clone());
+        let wire = encode(&me, &key, &t, chat.clone()).unwrap();
         let msg = decode(&key, &t, &wire).unwrap();
         assert_eq!(msg.from, me.public());
         assert_eq!(msg.payload, chat);
@@ -192,7 +219,8 @@ mod tests {
                 text: "ok".into(),
                 mentions: vec![],
             },
-        );
+        )
+        .unwrap();
         let b = encode(
             &me,
             &key,
@@ -201,7 +229,8 @@ mod tests {
                 text: "ok".into(),
                 mentions: vec![],
             },
-        );
+        )
+        .unwrap();
         assert_ne!(a, b);
     }
 
@@ -209,7 +238,7 @@ mod tests {
     fn wrong_key_or_room_is_rejected() {
         let me = SecretKey::generate();
         let (key, t) = (RoomKey::generate(), topic());
-        let wire = encode(&me, &key, &t, Payload::Bye);
+        let wire = encode(&me, &key, &t, Payload::Bye).unwrap();
         assert!(matches!(
             decode(&RoomKey::generate(), &t, &wire),
             Err(DecodeError::Decrypt)
@@ -224,7 +253,7 @@ mod tests {
     fn tampering_is_rejected() {
         let me = SecretKey::generate();
         let (key, t) = (RoomKey::generate(), topic());
-        let mut wire = encode(&me, &key, &t, Payload::Bye).to_vec();
+        let mut wire = encode(&me, &key, &t, Payload::Bye).unwrap().to_vec();
         let last = wire.len() - 1;
         wire[last] ^= 1;
         assert!(decode(&key, &t, &wire).is_err());
@@ -234,7 +263,7 @@ mod tests {
     fn ticket_roundtrip() {
         let peer = EndpointAddr::new(SecretKey::generate().public());
         let ticket = Ticket::new("Book club".into(), topic(), RoomKey::generate(), vec![peer]);
-        let text = format!(" {ticket}\n");
+        let text = format!(" {}\n", ticket.to_text().unwrap());
         let parsed: Ticket = text.parse().unwrap();
         assert_eq!(parsed.name, "Book club");
         assert_eq!(parsed.topic, ticket.topic);
