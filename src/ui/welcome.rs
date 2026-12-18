@@ -8,7 +8,7 @@ use crate::model::Status;
 pub fn view(app: &App) -> Element<'_, Message> {
     let starting = app.status == Status::Starting;
 
-    let name = text_input("Display name", &app.nickname)
+    let name = text_input("display name", &app.nickname)
         .on_input(Message::NicknameChanged)
         .on_submit(Message::StartPressed)
         .style(theme::text_input::field)
