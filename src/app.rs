@@ -880,7 +880,7 @@ mod tests {
         assert_eq!(draft(&app, room), "@anabel ");
         assert!(rx.try_recv().is_err(), "nothing sent yet");
 
-        // ...and sends once the list is closed.
+        // ...and sends once the list is closed
         let _ = app.update(Message::Send(room));
         assert_eq!(sent_mentions(&mut rx).len(), 1);
     }
