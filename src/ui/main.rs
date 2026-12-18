@@ -1,191 +1,643 @@
+//! A borderless sidebar listing rooms and a pane grid where each pane is a
+//! room with a title bar, message list, member list and composer
+
+use iced::widget::pane_grid::{self, Pane, PaneGrid};
+use iced::widget::scrollable::{Direction, Scrollbar};
+use iced::widget::text::Span;
 use iced::widget::{
-    button, column, container, rich_text, row, rule, scrollable, span, text, text_input,
+    Space, button, column, container, rich_text, row, rule, scrollable, span, text, text_input,
+    tooltip,
 };
-use iced::{Alignment, Element, Fill, Font, Length, font};
+use iced::{Alignment, Element, Fill, Font, Length, Padding, font};
 use iroh::EndpointId;
 
-use crate::app::{App, Message};
+use crate::app::{App, Message, PaneState, PromptKind, Suggestion};
+use crate::composer::markdown::{self, Style};
 use crate::model::{Author, Line, Room, short_id};
+use crate::net::RoomId;
+use crate::{appearance::theme, composer::mention};
 
-pub fn view<'a>(app: &'a App, me: &EndpointId) -> Element<'a, Message> {
-    let pane = match app.selected.and_then(|id| app.room(&id)) {
-        Some(room) => room_view(app, room),
-        None => {
-            container(text("Create a room, or paste an invite to join one.").style(text::secondary))
-                .center(Fill)
-                .into()
-        }
-    };
-    row![sidebar(app, me), pane].height(Fill).into()
+const SIDEBAR_WIDTH: f32 = 190.0;
+const MEMBER_LIST_WIDTH: f32 = 150.0;
+/// Gap between panes and around the grid.
+const GAP: f32 = 6.0;
+/// Roughly one character of Iosevka Term at 13 px.
+const CHAR: f32 = 7.0;
+
+pub fn view<'a>(app: &'a App, me: &'a EndpointId) -> Element<'a, Message> {
+    let grid = PaneGrid::new(&app.panes, |pane, state, _maximized| {
+        pane_view(app, me, pane, state)
+    })
+    .on_click(Message::PaneClicked)
+    .on_drag(Message::PaneDragged)
+    .on_resize(6, Message::PaneResized)
+    .spacing(GAP)
+    .style(theme::pane_grid::primary);
+
+    container(row![
+        sidebar(app, me),
+        container(grid).padding(Padding {
+            top: GAP,
+            right: GAP,
+            bottom: GAP,
+            left: 0.0,
+        }),
+    ])
+    .style(theme::container::general)
+    .width(Fill)
+    .height(Fill)
+    .into()
 }
 
-fn sidebar<'a>(app: &'a App, me: &EndpointId) -> Element<'a, Message> {
-    let identity = column![
-        text(&app.nickname).size(18),
-        text(format!("id {}", short_id(me)))
-            .size(12)
-            .style(text::secondary),
-    ]
-    .spacing(2);
+// ---------------------------------------------------------------------------
+// Sidebar
+// ---------------------------------------------------------------------------
 
-    let rooms = app.rooms.iter().fold(column![].spacing(2), |col, room| {
-        let selected = app.selected == Some(room.id);
-        let label = if room.unread > 0 {
-            format!("{}  ({})", room.name, room.unread)
+fn sidebar<'a>(app: &'a App, me: &EndpointId) -> Element<'a, Message> {
+    // Status dot and current nickname
+    let header = row![
+        text("●").size(9).style(theme::text::success),
+        text(&app.nickname).font(theme::FONT_BOLD),
+        Space::new().width(Fill),
+        text(short_id(me)).size(11).style(theme::text::timestamp),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .padding([6, 8]);
+
+    let focused_room = app.focused_room();
+    let rooms = app.rooms.iter().fold(column![].spacing(1), |col, room| {
+        let open = app.is_visible(room.id);
+        let focused = focused_room == Some(room.id);
+        // "@" when someone mentioned you, else a dot for plain unread.
+        let indicator: Element<'_, Message> = if room.highlights > 0 {
+            text("@")
+                .size(12)
+                .font(theme::FONT_BOLD)
+                .style(theme::text::highlight)
+                .into()
+        } else if room.unread > 0 {
+            text("●").size(9).style(theme::text::unread).into()
         } else {
-            room.name.clone()
+            Space::new().width(Length::Fixed(0.0)).into()
         };
+        let label = row![
+            container(indicator)
+                .width(Length::Fixed(12.0))
+                .align_x(Alignment::Center),
+            text(&room.name).style(if room.unread > 0 {
+                theme::text::primary
+            } else {
+                theme::text::secondary
+            }),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(2);
+
         col.push(
-            button(text(label).size(14))
+            button(label)
                 .width(Fill)
-                .style(if selected {
-                    button::primary
-                } else {
-                    button::text
-                })
+                .padding([3, 6])
+                .style(theme::button::sidebar_buffer(open, focused))
                 .on_press(Message::Select(room.id)),
         )
     });
 
-    let create = column![
-        text("New room").size(13).style(text::secondary),
-        row![
-            text_input("Room name", &app.new_room_input)
-                .on_input(Message::NewRoomChanged)
-                .on_submit(Message::CreateRoom)
-                .padding(8),
-            button(text("Create"))
-                .on_press(Message::CreateRoom)
-                .padding([8, 12]),
-        ]
-        .spacing(6),
-    ]
-    .spacing(4);
-
-    let join = column![
-        text("Join with an invite").size(13).style(text::secondary),
-        row![
-            text_input("chat…", &app.ticket_input)
-                .on_input(Message::TicketChanged)
-                .on_submit(Message::JoinRoom)
-                .padding(8),
-            button(text("Join"))
-                .on_press(Message::JoinRoom)
-                .padding([8, 12]),
-        ]
-        .spacing(6),
-    ]
-    .spacing(4);
-
     let mut col = column![
-        identity,
-        rule::horizontal(1),
-        scrollable(rooms).height(Fill),
-        create,
-        join
+        header,
+        scrollable(rooms)
+            .direction(thin_scrollbar())
+            .style(theme::scrollable::thin)
+            .height(Fill),
+        bottom_actions(app),
     ]
-    .spacing(12);
+    .spacing(6);
 
     if let Some(err) = &app.error {
         col = col.push(
             row![
-                text(err).size(13).style(text::danger).width(Fill),
-                button(text("×").size(13))
-                    .style(button::text)
+                text(err).size(12).style(theme::text::error).width(Fill),
+                button(text("×").size(12))
+                    .style(theme::button::secondary)
+                    .padding([0, 4])
                     .on_press(Message::DismissError),
             ]
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Start),
         );
     }
 
     container(col)
-        .padding(12)
-        .width(Length::Fixed(270.0))
+        .padding(Padding {
+            top: GAP,
+            right: GAP,
+            bottom: GAP,
+            left: GAP,
+        })
+        .width(Length::Fixed(SIDEBAR_WIDTH))
         .height(Fill)
-        .style(container::rounded_box)
         .into()
 }
 
-fn room_view<'a>(app: &'a App, room: &'a Room) -> Element<'a, Message> {
-    let peers = match room.neighbors.len() {
-        0 => "waiting for peers".to_owned(),
-        1 => "1 peer connected".to_owned(),
-        n => format!("{n} peers connected"),
+/// "new room" / "join" buttons, or the inline form one of them opened.
+fn bottom_actions(app: &App) -> Element<'_, Message> {
+    let Some(prompt) = &app.prompt else {
+        return row![
+            button(text("+ new room").size(12))
+                .style(theme::button::secondary)
+                .padding([3, 6])
+                .on_press(Message::OpenPrompt(PromptKind::NewRoom)),
+            button(text("↳ join").size(12))
+                .style(theme::button::secondary)
+                .padding([3, 6])
+                .on_press(Message::OpenPrompt(PromptKind::Join)),
+        ]
+        .spacing(4)
+        .into();
     };
 
-    let header = row![
-        column![
-            text(&room.name).size(20),
-            text(peers).size(12).style(text::secondary)
+    let (placeholder, action) = match prompt.kind {
+        PromptKind::NewRoom => ("Room name", "create"),
+        PromptKind::Join => ("Paste an invite", "join"),
+    };
+
+    column![
+        text_input(placeholder, &prompt.value)
+            .id(app.prompt_input.clone())
+            .on_input(Message::PromptChanged)
+            .on_submit(Message::SubmitPrompt)
+            .style(theme::text_input::field)
+            .size(12)
+            .padding(6),
+        row![
+            button(text(action).size(12))
+                .style(theme::button::secondary)
+                .padding([3, 6])
+                .on_press(Message::SubmitPrompt),
+            button(text("cancel").size(12))
+                .style(theme::button::secondary)
+                .padding([3, 6])
+                .on_press(Message::CancelPrompt),
         ]
-        .width(Fill),
-        button(text("Invite"))
-            .on_press(Message::Invite(room.id))
-            .padding([6, 12]),
-        button(text("Leave"))
-            .style(button::secondary)
-            .on_press(Message::Leave(room.id))
-            .padding([6, 12]),
+        .spacing(4),
     ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    .spacing(4)
+    .into()
+}
 
-    let lines = room.lines.iter().fold(column![].spacing(4), |col, line| {
-        col.push(line_view(app, room, line))
-    });
+// ---------------------------------------------------------------------------
+// Panes
+// ---------------------------------------------------------------------------
 
-    let composer = row![
-        text_input("Message", &app.draft)
-            .on_input(Message::DraftChanged)
-            .on_submit(Message::Send)
-            .padding(10),
-        button(text("Send"))
-            .on_press(Message::Send)
-            .padding([10, 16]),
-    ]
-    .spacing(8);
+fn pane_view<'a>(
+    app: &'a App,
+    me: &'a EndpointId,
+    pane: Pane,
+    state: &'a PaneState,
+) -> pane_grid::Content<'a, Message> {
+    let focused = pane == app.focus;
+    let room = state.room.and_then(|id| app.room(&id));
 
-    let mut col = column![header];
-    if let Some(invite) = &room.invite {
-        // Read-only (no on_input) but selectable, for copying by hand.
-        col = col.push(text_input("", invite).size(12).padding(6));
+    let (title, body): (String, Element<'a, Message>) = room.map_or_else(
+        || {
+            let hint = text("Select a room in the sidebar, or create one with \"+ new room\".")
+                .style(theme::text::timestamp);
+            ("empty".to_owned(), container(hint).center(Fill).into())
+        },
+        |room| {
+            (
+                title_text(room),
+                room_body(app, me, room, state.show_members),
+            )
+        },
+    );
+
+    let title_bar = pane_grid::TitleBar::new(
+        container(text(title).style(theme::text::secondary)).padding([0, 4]),
+    )
+    .controls(pane_grid::Controls::new(controls(pane, state, room)))
+    .always_show_controls()
+    .padding(6)
+    .style(theme::container::title_bar);
+
+    pane_grid::Content::new(body)
+        .title_bar(title_bar)
+        .style(theme::container::buffer(focused))
+}
+
+/// Formatted as "<room name> - <#> member(s)"
+fn title_text(room: &Room) -> String {
+    let count = room.members.len().saturating_add(1); // + me
+    let members = if count == 1 { "member" } else { "members" };
+    let waiting = if room.neighbors.is_empty() {
+        " · waiting for peers"
+    } else {
+        ""
+    };
+    format!("{} - {count} {members}{waiting}", room.name)
+}
+
+fn controls<'a>(pane: Pane, state: &PaneState, room: Option<&Room>) -> Element<'a, Message> {
+    let mut controls = row![].spacing(2).align_y(Alignment::Center);
+
+    if let Some(room) = room {
+        controls = controls
+            .push(control(
+                "invite",
+                "Copy an invite to this room",
+                Message::Invite(room.id),
+            ))
+            .push(control(
+                if state.show_members {
+                    "nicks ▸"
+                } else {
+                    "nicks ◂"
+                },
+                "Toggle the member list",
+                Message::ToggleMembers(pane),
+            ))
+            .push(control("leave", "Leave this room", Message::Leave(room.id)));
     }
-    col.push(scrollable(lines).height(Fill).width(Fill).anchor_bottom())
-        .push(composer)
-        .spacing(10)
-        .padding(12)
+
+    controls
+        .push(control(
+            "│",
+            "Split side by side",
+            Message::Split(pane, pane_grid::Axis::Vertical),
+        ))
+        .push(control(
+            "─",
+            "Split top and bottom",
+            Message::Split(pane, pane_grid::Axis::Horizontal),
+        ))
+        .push(control("×", "Close pane", Message::ClosePane(pane)))
+        .into()
+}
+
+fn control<'a>(label: &'a str, tip: &'a str, on_press: Message) -> Element<'a, Message> {
+    tooltip(
+        button(text(label).size(12))
+            .style(theme::button::secondary)
+            .padding([2, 6])
+            .on_press(on_press),
+        container(text(tip).size(12).style(theme::text::primary))
+            .padding([4, 8])
+            .style(theme::container::general),
+        tooltip::Position::Bottom,
+    )
+    .into()
+}
+
+fn room_body<'a>(
+    app: &'a App,
+    me: &'a EndpointId,
+    room: &'a Room,
+    show_members: bool,
+) -> Element<'a, Message> {
+    let lines = room.lines.iter().enumerate().fold(
+        column![].spacing(2).padding([6, 10]),
+        |col, (index, line)| col.push(line_view(app, me, room, index, line)),
+    );
+    let messages = scrollable(lines)
+        .direction(thin_scrollbar())
+        .style(theme::scrollable::thin)
+        .anchor_bottom()
+        .width(Fill)
+        .height(Fill);
+
+    let mut middle = row![messages].height(Fill);
+    if show_members {
+        middle = middle
+            .push(rule::vertical(1).style(theme::rule::separator))
+            .push(member_list(app, me, room));
+    }
+
+    let composer = container(
+        text_input(&format!("Message {}", room.name), &room.draft)
+            .id(room.composer.clone())
+            .on_input(move |v| Message::DraftChanged(room.id, v))
+            .on_submit(Message::Send(room.id))
+            .style(theme::text_input::composer)
+            .padding([8, 10]),
+    )
+    .style(theme::container::input_bar)
+    .width(Fill);
+
+    // The invite strip and the autocomplete list come and go. Each lives in a
+    // slot whose outer widget is always a `container`, so iced's widget tree
+    // keeps the same shape and the composer below keeps keyboard focus.
+    // (Inserting them directly, or swapping a `Space` for them, drops focus:
+    // confirmed by typing into the running app.)
+    let invite = slot(
+        room.invite
+            .as_deref()
+            .map(|invite| invite_strip(room, invite)),
+    );
+    let suggestions = app.suggestions(room.id);
+    let completion =
+        slot((!suggestions.is_empty()).then(|| completion_list(app, room, suggestions)));
+    column![invite, middle, completion, composer].into()
+}
+
+/// A place in the layout for something that is sometimes shown.
+fn slot(content: Option<Element<'_, Message>>) -> Element<'_, Message> {
+    container(content.unwrap_or_else(|| Space::new().width(0).height(0).into())).into()
+}
+
+/// The autocomplete list above the composer: members, emoji or commands.
+fn completion_list<'a>(
+    app: &'a App,
+    room: &'a Room,
+    suggestions: Vec<Suggestion>,
+) -> Element<'a, Message> {
+    let selected = app
+        .completion
+        .selected
+        .min(suggestions.len().saturating_sub(1));
+    let width = if matches!(suggestions.first(), Some(Suggestion::Command(_))) {
+        480.0
+    } else {
+        300.0
+    };
+
+    let rows =
+        suggestions
+            .into_iter()
+            .enumerate()
+            .fold(column![].spacing(1), |col, (i, suggestion)| {
+                let entry: Element<'a, Message> = match suggestion {
+                    Suggestion::Member { id, name } => row![
+                        text(name).style(theme::text::nickname(theme::nick_color(id.as_bytes()))),
+                        Space::new().width(Fill),
+                        text(short_id(&id)).size(11).style(theme::text::timestamp),
+                    ]
+                    .align_y(Alignment::Center)
+                    .into(),
+                    Suggestion::Emoji { shortcode, emoji } => row![
+                        // Naming the emoji font skips searching every system
+                        // font for one that has the glyph.
+                        text(emoji)
+                            .font(theme::EMOJI_FONT)
+                            .width(Length::Fixed(22.0)),
+                        text(format!(":{shortcode}:")).style(theme::text::secondary),
+                    ]
+                    .align_y(Alignment::Center)
+                    .into(),
+                    Suggestion::Command(spec) => row![
+                        text(spec.usage()).style(theme::text::primary),
+                        Space::new().width(Fill),
+                        text(spec.help).size(11).style(theme::text::timestamp),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .into(),
+                };
+                col.push(
+                    button(entry)
+                        .width(Fill)
+                        .padding([3, 8])
+                        .style(theme::button::suggestion(i == selected))
+                        .on_press(Message::PickSuggestion(room.id, i)),
+                )
+            });
+
+    let hint = text("tab/enter pick · ↑↓ move · esc close")
+        .size(11)
+        .style(theme::text::timestamp);
+
+    container(
+        container(column![rows, container(hint).padding([2, 8])].spacing(2))
+            .padding(4)
+            .width(Length::Fixed(width))
+            .style(theme::container::suggestions),
+    )
+    .padding(Padding {
+        top: 0.0,
+        right: 10.0,
+        bottom: 6.0,
+        left: 10.0,
+    })
+    .into()
+}
+
+/// The last invite, in a read-only field so it can be selected and copied.
+fn invite_strip<'a>(room: &'a Room, invite: &'a str) -> Element<'a, Message> {
+    container(
+        row![
+            text("invite").size(12).style(theme::text::server),
+            text_input("", invite)
+                .size(12)
+                .padding(4)
+                .style(theme::text_input::field),
+            button(text("×").size(12))
+                .style(theme::button::secondary)
+                .padding([2, 6])
+                .on_press(Message::DismissInvite(room.id)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([6, 10])
+    .into()
+}
+
+/// `HH:MM nick message`, with wrapped lines hanging under the message text.
+/// Actions read `HH:MM * nick waves`.
+fn line_view<'a>(
+    app: &'a App,
+    me: &EndpointId,
+    room: &'a Room,
+    index: usize,
+    line: &'a Line,
+) -> Element<'a, Message> {
+    let time = text(line.at.format("%R").to_string()).style(theme::text::timestamp);
+    let author = match line.author {
+        Author::Me => Some((app.nickname.clone(), theme::nick_color(me.as_bytes()))),
+        Author::Peer(id) => Some((room.name_of(&id), theme::nick_color(id.as_bytes()))),
+        Author::Event | Author::System => None,
+    };
+
+    if let Some((nick, color)) = author {
+        let nick = text(nick).style(theme::text::nickname(color));
+        let body = body_view(app, me, room, index, line);
+        let row = if line.action {
+            row![
+                time,
+                text("*").style(theme::text::nickname(color)),
+                nick,
+                body
+            ]
+        } else {
+            row![time, nick, body]
+        }
+        .spacing(CHAR);
+        if line.highlight {
+            container(row)
+                .width(Fill)
+                .style(theme::container::highlight)
+                .into()
+        } else {
+            row.into()
+        }
+    } else {
+        let style = if line.author == Author::Event {
+            theme::text::server
+        } else {
+            theme::text::secondary
+        };
+        row![time, text(&line.text).style(style).width(Fill)]
+            .spacing(CHAR)
+            .into()
+    }
+}
+
+/// Clicking a hidden spoiler reveals it: (room, line index, spoiler number).
+type SpoilerLink = (RoomId, usize, usize);
+
+/// Message text with markdown styling, `@mentions` in the mentioned member's
+/// colour (bold when it's you), and click-to-reveal spoilers.
+fn body_view<'a>(
+    app: &'a App,
+    me: &EndpointId,
+    room: &'a Room,
+    index: usize,
+    line: &'a Line,
+) -> Element<'a, Message> {
+    let body = line.text.as_str();
+
+    let names: Vec<(EndpointId, String)> = line
+        .mentions
+        .iter()
+        .map(|id| {
+            let name = if id == me {
+                app.nickname.clone()
+            } else {
+                room.name_of(id)
+            };
+            (*id, name)
+        })
+        .collect();
+    let candidates: Vec<(EndpointId, &str)> = names
+        .iter()
+        .map(|(id, name)| (*id, name.as_str()))
+        .collect();
+    let mentions = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        mention::find(body, &candidates)
+    };
+
+    let mut spans: Vec<Span<'a, SpoilerLink>> = Vec::new();
+    for segment in markdown::parse(body) {
+        for (range, mentioned) in split_by_mentions(segment.range, &mentions) {
+            if let Some(slice) = body.get(range) {
+                let spoiler = segment.style.spoiler.map(|n| {
+                    let hidden = !room.revealed.contains(&(index, n));
+                    (hidden, (room.id, index, n))
+                });
+                spans.push(styled_span(slice, segment.style, mentioned, me, spoiler));
+            }
+        }
+    }
+
+    rich_text(spans)
+        .on_link_click(|(room, line, spoiler)| Message::RevealSpoiler(room, line, spoiler))
         .width(Fill)
         .into()
 }
 
-fn line_view<'a>(app: &'a App, room: &'a Room, line: &'a Line) -> Element<'a, Message> {
-    let time = line.at.format("%H:%M").to_string();
-    let bold = Font {
-        weight: font::Weight::Bold,
-        ..Font::DEFAULT
+fn styled_span<'a>(
+    slice: &'a str,
+    style: Style,
+    mentioned: Option<EndpointId>,
+    me: &EndpointId,
+    spoiler: Option<(bool, SpoilerLink)>,
+) -> Span<'a, SpoilerLink> {
+    let bold = style.bold || mentioned.as_ref() == Some(me);
+    let font = Font {
+        weight: if bold {
+            font::Weight::Bold
+        } else {
+            font::Weight::Normal
+        },
+        style: if style.italic {
+            font::Style::Italic
+        } else {
+            font::Style::Normal
+        },
+        ..theme::FONT
+    };
+    let color = match mentioned {
+        Some(id) => theme::nick_color(id.as_bytes()),
+        None if style.code => theme::CODE,
+        None => theme::TEXT,
     };
 
-    let content: Element<'a, Message> = match line.author {
-        Author::System => text(&line.text).size(13).style(text::secondary).into(),
-        Author::Me => named(app.nickname.clone(), &line.text, bold),
-        Author::Peer(id) => named(room.name_of(&id), &line.text, bold),
-    };
+    let mut span = span(slice)
+        .font(font)
+        .color(color)
+        .underline(style.underline)
+        .strikethrough(style.strike);
+    if style.code {
+        span = span.background(theme::CODE_BG);
+    }
+    match spoiler {
+        // Hidden: a solid block, clickable.
+        Some((true, link)) => span
+            .color(theme::SPOILER)
+            .background(theme::SPOILER)
+            .link(link),
+        Some((false, _)) => span.background(theme::SPOILER_REVEALED_BG),
+        None => span,
+    }
+}
 
-    row![
-        text(time)
-            .size(12)
-            .style(text::secondary)
-            .width(Length::Fixed(42.0)),
-        content
-    ]
-    .spacing(6)
-    .align_y(Alignment::Start)
+/// Cut a markdown segment where @-mentions start and end.
+fn split_by_mentions(
+    range: std::ops::Range<usize>,
+    mentions: &[mention::Found],
+) -> Vec<(std::ops::Range<usize>, Option<EndpointId>)> {
+    let mut out = Vec::new();
+    let mut pos = range.start;
+    for found in mentions {
+        let start = found.range.start.max(range.start);
+        let end = found.range.end.min(range.end);
+        if start >= end {
+            continue;
+        }
+        if pos < start {
+            out.push((pos..start, None));
+        }
+        out.push((start..end, Some(found.id)));
+        pos = end;
+    }
+    if pos < range.end {
+        out.push((pos..range.end, None));
+    }
+    out
+}
+
+fn member_list<'a>(app: &'a App, me: &EndpointId, room: &'a Room) -> Element<'a, Message> {
+    let mine =
+        text(app.nickname.as_str()).style(theme::text::nickname(theme::nick_color(me.as_bytes())));
+    let names =
+        room.sorted_members()
+            .into_iter()
+            .fold(column![mine].spacing(2), |col, (id, name)| {
+                col.push(text(name).style(theme::text::nickname(theme::nick_color(id.as_bytes()))))
+            });
+
+    container(
+        scrollable(names)
+            .direction(thin_scrollbar())
+            .style(theme::scrollable::thin)
+            .height(Fill),
+    )
+    .padding([6, 10])
+    .width(Length::Fixed(MEMBER_LIST_WIDTH))
+    .height(Fill)
     .into()
 }
 
-/// "**name** text" as one wrapped paragraph.
-fn named<'a>(name: String, body: &'a str, bold: Font) -> Element<'a, Message> {
-    rich_text::<(), _, _, _>([span(format!("{name} ")).font(bold), span(body)])
-        .size(15)
-        .into()
+fn thin_scrollbar() -> Direction {
+    Direction::Vertical(Scrollbar::new().width(4).scroller_width(4))
 }

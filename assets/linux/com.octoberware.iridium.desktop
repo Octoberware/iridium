@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Iridium
+Comment=Lightweight IRC client
+Type=Application
+Keywords=IRC;IM;Chat;
+Categories=Network;IRCClient;
+Exec=iridium %U
+Icon=com.octoberware.iridium
+StartupWMClass=com.octoberware.iridium
+MimeType=x-scheme-handler/irc;x-scheme-handler/ircs;x-scheme-handler/iridium;
+Terminal=false

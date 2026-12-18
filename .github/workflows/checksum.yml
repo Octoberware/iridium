@@ -1,0 +1,34 @@
+name: Checksum
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Specify tag to generate checksum"
+        required: true
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Artifacts
+        uses: robinraju/release-downloader@28fc21f50d76778e7023361aa1f863e717d3d56f # v1.13
+        with:
+          tag: ${{ github.event.inputs.tag }}
+          fileName: h*
+
+      - name: Generate checksum
+        uses: jmgilman/actions-generate-checksum@238073f4c02f2810adb91c96bdd1e276a5ae9ed6 # v1
+        with:
+          patterns: h*
+          method: sha256
+          output: checksums.txt
+
+      - name: Publish checksums
+        uses: svenstaro/upload-release-action@29e53e917877a24fad85510ded594ab3c9ca12de # v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: checksums.txt
+          tag: ${{ github.event.inputs.tag }}
+          overwrite: true

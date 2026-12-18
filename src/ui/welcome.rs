@@ -1,7 +1,8 @@
 use iced::widget::{button, center, column, container, text, text_input};
-use iced::{Element, Length};
+use iced::{Element, Fill, Length};
 
 use crate::app::{App, Message};
+use crate::appearance::theme;
 use crate::model::Status;
 
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -10,33 +11,42 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let name = text_input("Display name", &app.nickname)
         .on_input(Message::NicknameChanged)
         .on_submit(Message::StartPressed)
-        .padding(10);
+        .style(theme::text_input::field)
+        .padding(8);
 
-    let start = button(text(if starting { "Connecting…" } else { "Start" }))
+    let start = button(text(if starting { "connecting…" } else { "start" }).font(theme::FONT_BOLD))
         .on_press_maybe((!starting).then_some(Message::StartPressed))
-        .padding([8, 16]);
+        .style(theme::button::primary)
+        .padding([6, 14]);
 
-    let status = match (&app.status, &app.error) {
-        (Status::Failed(e), _) => text(e.clone()).style(text::danger),
-        (_, Some(e)) => text(e.clone()).style(text::danger),
-        (Status::Starting, _) => {
-            text("Finding a relay so peers can reach you…").style(text::secondary)
+    let error = match &app.status {
+        Status::Failed(e) => Some(e.as_str()),
+        _ => app.error.as_deref(),
+    };
+    let status = match (error, starting) {
+        (Some(e), _) => text(e).style(theme::text::error),
+        (None, true) => {
+            text("Finding a relay so peers can reach you…").style(theme::text::secondary)
         }
-        _ => text(""),
+        (None, false) => text(""),
     }
-    .size(14);
+    .size(12);
 
     let form = column![
-        text("Private rooms").size(30),
-        text("Chat directly with the people you invite. There is no server keeping your messages.")
-            .style(text::secondary)
-            .size(14),
+        text("iridium")
+            .size(26)
+            .font(theme::FONT_BOLD)
+            .style(theme::text::primary),
         name,
         start,
         status,
     ]
-    .spacing(14)
-    .width(Length::Fixed(380.0));
+    .spacing(12)
+    .width(Length::Fixed(340.0));
 
-    center(container(form).padding(24)).into()
+    container(center(form))
+        .style(theme::container::general)
+        .width(Fill)
+        .height(Fill)
+        .into()
 }

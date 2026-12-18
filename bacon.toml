@@ -1,0 +1,8 @@
+default_job = "clippy"
+
+[jobs.clippy]
+command = [
+    "cargo", "clippy",
+    "--all-targets",
+]
+need_stdout = false

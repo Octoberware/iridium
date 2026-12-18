@@ -1,8 +1,9 @@
-//! UI-side state for rooms and messages.
+//! UI-side state for rooms and messages
 
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Local};
+use iced::widget;
 use iroh::EndpointId;
 
 use crate::net::RoomId;
@@ -22,7 +23,9 @@ pub enum Status {
 pub enum Author {
     Me,
     Peer(EndpointId),
-    /// Joins, leaves, hints.
+    /// Joins and leaves
+    Event,
+    /// Hints and notices from the app itself
     System,
 }
 
@@ -31,6 +34,12 @@ pub struct Line {
     pub author: Author,
     pub text: String,
     pub at: DateTime<Local>,
+    /// Members this line @-mentions
+    pub mentions: Vec<EndpointId>,
+    /// Mentions us: drawn highlighted
+    pub highlight: bool,
+    /// A `/me` action: drawn as "* name text"
+    pub action: bool,
 }
 
 #[derive(Debug)]
@@ -38,12 +47,23 @@ pub struct Room {
     pub id: RoomId,
     pub name: String,
     pub lines: Vec<Line>,
-    /// Display names announced by members (id -> name).
+    /// Display names announced by members (id -> name)
     pub members: HashMap<EndpointId, String>,
-    /// Peers we are directly connected to in this room's gossip swarm.
+    /// Peers we are directly connected to in this room's gossip swarm
     pub neighbors: HashSet<EndpointId>,
     pub unread: usize,
-    /// Most recent invite ticket we generated, shown for manual copying.
+    /// Unread messages that mention the current user
+    pub highlights: usize,
+    /// Unsent text in this room's composer
+    pub draft: String,
+    /// Members picked from the autocomplete list since the last send. They
+    /// take priority over same-named members when resolving the draft
+    pub picked: Vec<(EndpointId, String)>,
+    /// Spoilers that were clicked open: (line index, spoiler number)
+    pub revealed: HashSet<(usize, usize)>,
+    /// So the composer can be focused after completing a mention
+    pub composer: widget::Id,
+    /// Most recent invite ticket the user generated, shown for manual copying
     pub invite: Option<String>,
 }
 
@@ -56,28 +76,55 @@ impl Room {
             members: HashMap::new(),
             neighbors: HashSet::new(),
             unread: 0,
+            highlights: 0,
+            draft: String::new(),
+            picked: Vec::new(),
+            revealed: HashSet::new(),
+            composer: widget::Id::unique(),
             invite: None,
         }
     }
 
     pub fn push(&mut self, author: Author, text: impl Into<String>, at: DateTime<Local>) {
-        self.lines.push(Line {
+        self.push_line(Line {
             author,
             text: text.into(),
             at,
+            mentions: Vec::new(),
+            highlight: false,
+            action: false,
         });
+    }
+
+    pub fn push_line(&mut self, line: Line) {
+        self.lines.push(line);
     }
 
     pub fn system(&mut self, text: impl Into<String>) {
         self.push(Author::System, text, Local::now());
     }
 
-    /// Name to show for a peer: their announced name, else a short key.
+    pub fn event(&mut self, text: impl Into<String>) {
+        self.push(Author::Event, text, Local::now());
+    }
+
+    /// Name to show for a peer: their announced name, else a short key
     pub fn name_of(&self, id: &EndpointId) -> String {
         self.members
             .get(id)
             .cloned()
             .unwrap_or_else(|| short_id(id))
+    }
+
+    /// Members sorted by display name for the member list
+    pub fn sorted_members(&self) -> Vec<(EndpointId, &str)> {
+        let mut members: Vec<_> = self
+            .members
+            .iter()
+            .map(|(id, name)| (*id, name.as_str()))
+            .collect();
+        members.sort_by_key(|(_, name)| name.to_lowercase());
+        members
     }
 }
 

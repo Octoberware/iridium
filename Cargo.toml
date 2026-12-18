@@ -1,6 +1,7 @@
 [package]
-name = "harmonia"
-version = "0.1.0"
+name = "iridium"
+authors = ["Cameron Howell<me@crhowell.com>"]
+version = "2026.1.0"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +10,7 @@ bytes = "1.12.2"
 chacha20poly1305 = "0.11.0"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 data-encoding = "2.11.1"
+emojis = "0.9"
 futures = "0.3.34"
 iced = { version = "0.14", features = ["tokio"] }
 iroh = "1"
@@ -20,3 +22,33 @@ serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0.2"
+windows_exe_info = "0.4"
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+
+# DENY PANICS
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+unchecked_time_subtraction = "deny"
+todo = "deny"
+string_slice = "deny"
+panic_in_result_fn = "deny"
+panic = "deny"
+exit = "deny"
+as_conversions = "deny"

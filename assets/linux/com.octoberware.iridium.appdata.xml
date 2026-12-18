@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+    <content_rating type="oars-1.1">
+        <content_attribute id="social-chat">moderate</content_attribute>
+    </content_rating>
+    <id>com.octoberware.iridium</id>
+    <metadata_license>MIT</metadata_license>
+    <project_license>GPL-3.0-or-later</project_license>
+    <name>Iridium</name>
+    <summary>Lightweight IRC client</summary>
+    <description>
+        <p>
+            Iridium is a lightweight IRC client built in Rust using iroh and iced.
+        </p>
+    </description>
+    <launchable type="desktop-id">com.octoberware.iridium.desktop</launchable>
+    <url type="homepage">https://octoberware.com</url>
+    <url type="faq">https://octoberware.com/getting-started</url>
+    <url type="vcs-browser">https://github.com/octoberware/iridium</url>
+    <url type="bugtracker">https://github.com/octoberware/iridium/issues</url>
+    <url type="contribute">https://octoberware.com/contributing</url>
+    <developer_name>Octoberware</developer_name>
+    <releases>
+        <release version="2026.1.0" date="2026-12-18">
+            <url type="details">https://github.com/octoberware/iridium/releases/tag/2026.1.0</url>
+        </release>
+    </releases>
+</component>

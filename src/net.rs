@@ -20,6 +20,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use iroh_gossip::{
     ALPN as GOSSIP_ALPN, Event as GossipEvent, Gossip, GossipReceiver, GossipSender, TopicId,
 };
+use tokio::sync::watch;
 
 use crate::protocol::{self, Payload, RoomKey, Ticket};
 
@@ -27,6 +28,8 @@ use crate::protocol::{self, Payload, RoomKey, Ticket};
 const MAX_MESSAGE_SIZE: usize = 16 * 1024;
 /// Leaves room for the signature, encryption and framing overhead.
 pub const MAX_TEXT_BYTES: usize = 12 * 1024;
+/// At most this many @-mentions per message (32 bytes each on the wire).
+pub const MAX_MENTIONS: usize = 32;
 /// How many extra bootstrap peers from our own ticket to pass on in invites.
 const MAX_FORWARDED_PEERS: usize = 4;
 /// How long to stay subscribed after saying goodbye, so the Bye gets out.
@@ -34,65 +37,71 @@ const BYE_GRACE: Duration = Duration::from_millis(500);
 
 pub type RoomId = TopicId;
 
-/// UI -> worker
+/// A UI-to-worker instruction
 #[derive(Debug, Clone)]
 pub enum Command {
-    /// Bind the endpoint. Must come first.
-    Start {
-        nickname: String,
-    },
-    CreateRoom {
-        name: String,
-    },
-    JoinRoom {
-        ticket: String,
-    },
+    /// Bind the endpoint
+    Start { nickname: String },
+    /// Instantiate a messaging room
+    CreateRoom { name: String },
+    /// Join an already existing room
+    JoinRoom { ticket: String },
     Send {
         room: RoomId,
         text: String,
+        mentions: Vec<EndpointId>,
+        /// A `/me` action rather than a plain message
+        action: bool,
     },
-    /// Produce a fresh invite ticket for a room.
-    Invite {
-        room: RoomId,
-    },
-    Leave {
-        room: RoomId,
-    },
+    /// Change the user's display name and re-announce it in every room
+    SetNickname(String),
+    /// Produce a fresh invite ticket for a room
+    Invite { room: RoomId },
+    /// Leave the current room
+    Leave { room: RoomId },
 }
 
-/// Worker -> UI
+/// A worker-to-UI instruction
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// The worker is running; keep this sender to issue commands.
+    /// The worker is running, so keep this sender to issue commands
     Ready(mpsc::Sender<Command>),
     Started {
         id: EndpointId,
     },
+    /// A messaging room has been opened
     RoomOpened {
         room: RoomId,
         name: String,
     },
+    /// An invite has been generated
     Invite {
         room: RoomId,
         ticket: String,
     },
+    /// A message has arrived or been created
     Message {
         room: RoomId,
         from: EndpointId,
         text: String,
+        /// Members the sender @-mentioned.
+        mentions: Vec<EndpointId>,
+        /// A `/me` action.
+        action: bool,
         sent_at: SystemTime,
     },
-    /// A member announced (or re-announced) their display name.
+    /// A member announced (or re-announced) their display name
     Member {
         room: RoomId,
         id: EndpointId,
         name: String,
     },
+    /// A member left the current room
     MemberLeft {
         room: RoomId,
         id: EndpointId,
     },
-    /// Direct gossip neighbours; a rough "am I connected to anyone?" signal.
+    /// Request to get direct gossip neighbors
     NeighborUp {
         room: RoomId,
         id: EndpointId,
@@ -101,17 +110,19 @@ pub enum Event {
         room: RoomId,
         id: EndpointId,
     },
+    /// Room was closed
     RoomClosed(RoomId),
+    /// An error of some sort has occurred
     Error(String),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NetOptions {
-    /// No relays, no DNS lookup, bind to 127.0.0.1. For tests and LAN experiments.
+    /// If `true`, do not use relays, do not perform DNS lookup, and bind to localhost
     pub local_only: bool,
 }
 
-/// Entry point used by `Subscription::run`.
+/// Entry point used by `Subscription::run`
 pub fn worker() -> impl Stream<Item = Event> {
     worker_with(NetOptions::default())
 }
@@ -155,7 +166,7 @@ async fn run(mut out: mpsc::Sender<Event>, opts: NetOptions) {
         }
     }
 
-    // The UI dropped its sender: the app is closing.
+    // The UI dropped its sender, meaning the app is closing
     if let Some(n) = node {
         n.shutdown().await;
     }
@@ -165,15 +176,14 @@ async fn emit(out: &mut mpsc::Sender<Event>, event: Event) {
     let _ = out.send(event).await;
 }
 
-// ---------------------------------------------------------------------------
-
 struct Node {
     endpoint: Endpoint,
     router: Router,
     gossip: Gossip,
     /// Address book for peers we learn about from tickets.
     lookup: MemoryLookup,
-    nickname: String,
+    /// Shared with every room task, so a /nick change reaches them all.
+    nickname: watch::Sender<String>,
     rooms: HashMap<RoomId, RoomState>,
     out: mpsc::Sender<Event>,
 }
@@ -211,8 +221,7 @@ impl Node {
             .context("binding endpoint")?;
 
         if !opts.local_only {
-            // Wait (briefly) for a home relay so our first invite is dialable
-            // from behind other people's NATs.
+            // Wait (briefly) for a home relay so our first invite is dialable from behind other people's NATs
             if tokio::time::timeout(Duration::from_secs(10), endpoint.online())
                 .await
                 .is_err()
@@ -234,7 +243,7 @@ impl Node {
             router,
             gossip,
             lookup,
-            nickname,
+            nickname: watch::Sender::new(nickname),
             rooms: HashMap::new(),
             out,
         })
@@ -253,7 +262,12 @@ impl Node {
                 self.open_room(ticket.name, ticket.topic, ticket.key, ticket.peers)
                     .await?;
             }
-            Command::Send { room, text } => {
+            Command::Send {
+                room,
+                text,
+                mut mentions,
+                action,
+            } => {
                 if text.len() > MAX_TEXT_BYTES {
                     bail!(
                         "Message too long ({} bytes, max {MAX_TEXT_BYTES})",
@@ -261,13 +275,28 @@ impl Node {
                     );
                 }
                 let state = self.room(&room)?;
-                let wire = protocol::encode(
-                    self.endpoint.secret_key(),
-                    &state.key,
-                    &room,
-                    Payload::Chat { text },
-                );
+                let wire =
+                    protocol::messages::encode(self.endpoint.secret_key(), &state.key, &room, {
+                        mentions.truncate(MAX_MENTIONS);
+                        if action {
+                            Payload::Action { text, mentions }
+                        } else {
+                            Payload::Chat { text, mentions }
+                        }
+                    });
                 state.sender.broadcast(wire).await.context("broadcast")?;
+            }
+            Command::SetNickname(name) => {
+                self.nickname.send_replace(name.clone());
+                for (room, state) in &self.rooms {
+                    let hello = protocol::messages::encode(
+                        self.endpoint.secret_key(),
+                        &state.key,
+                        room,
+                        Payload::Hello { name: name.clone() },
+                    );
+                    state.sender.broadcast(hello).await.context("broadcast")?;
+                }
             }
             Command::Invite { room } => {
                 let me = self.endpoint.id();
@@ -290,7 +319,7 @@ impl Node {
             }
             Command::Leave { room } => {
                 if let Some(state) = self.rooms.remove(&room) {
-                    let bye = protocol::encode(
+                    let bye = protocol::messages::encode(
                         self.endpoint.secret_key(),
                         &state.key,
                         &room,
@@ -340,7 +369,7 @@ impl Node {
             topic,
             key: key.clone(),
             secret: self.endpoint.secret_key().clone(),
-            nickname: self.nickname.clone(),
+            nickname: self.nickname.subscribe(),
             sender: sender.clone(),
             out: self.out.clone(),
         };
@@ -363,7 +392,12 @@ impl Node {
     async fn shutdown(mut self) {
         let mut leaving = Vec::new();
         for (room, state) in self.rooms.drain() {
-            let bye = protocol::encode(self.endpoint.secret_key(), &state.key, &room, Payload::Bye);
+            let bye = protocol::messages::encode(
+                self.endpoint.secret_key(),
+                &state.key,
+                &room,
+                Payload::Bye,
+            );
             let _ = state.sender.broadcast(bye).await;
             leaving.push(state);
         }
@@ -378,25 +412,23 @@ impl Node {
     }
 }
 
-// ---------------------------------------------------------------------------
-
 struct RoomCtx {
     topic: TopicId,
     key: RoomKey,
     secret: SecretKey,
-    nickname: String,
+    nickname: watch::Receiver<String>,
     sender: GossipSender,
     out: mpsc::Sender<Event>,
 }
 
 impl RoomCtx {
     async fn announce(&self) {
-        let hello = protocol::encode(
+        let hello = protocol::messages::encode(
             &self.secret,
             &self.key,
             &self.topic,
             Payload::Hello {
-                name: self.nickname.clone(),
+                name: self.nickname.borrow().clone(),
             },
         );
         if let Err(e) = self.sender.broadcast(hello).await {
@@ -417,30 +449,41 @@ async fn room_loop(mut ctx: RoomCtx, mut receiver: GossipReceiver) {
                 Event::NeighborUp { room, id }
             }
             Ok(GossipEvent::NeighborDown(id)) => Event::NeighborDown { room, id },
-            Ok(GossipEvent::Received(msg)) => match protocol::decode(&ctx.key, &room, &msg.content)
-            {
-                Ok(incoming) => match incoming.payload {
-                    Payload::Hello { name } => Event::Member {
-                        room,
-                        id: incoming.from,
-                        name: sanitize_name(&name),
+            Ok(GossipEvent::Received(msg)) => {
+                match protocol::messages::decode(&ctx.key, &room, &msg.content) {
+                    Ok(incoming) => match incoming.payload {
+                        Payload::Hello { name } => Event::Member {
+                            room,
+                            id: incoming.from,
+                            name: sanitize_name(&name),
+                        },
+                        Payload::Chat { text, mentions } => message_event(
+                            room,
+                            incoming.from,
+                            text,
+                            mentions,
+                            false,
+                            incoming.sent_at,
+                        ),
+                        Payload::Action { text, mentions } => message_event(
+                            room,
+                            incoming.from,
+                            text,
+                            mentions,
+                            true,
+                            incoming.sent_at,
+                        ),
+                        Payload::Bye => Event::MemberLeft {
+                            room,
+                            id: incoming.from,
+                        },
                     },
-                    Payload::Chat { text } => Event::Message {
-                        room,
-                        from: incoming.from,
-                        text,
-                        sent_at: incoming.sent_at,
-                    },
-                    Payload::Bye => Event::MemberLeft {
-                        room,
-                        id: incoming.from,
-                    },
-                },
-                Err(e) => {
-                    tracing::warn!(from = %msg.delivered_from.fmt_short(), "dropping message: {e}");
-                    continue;
+                    Err(e) => {
+                        tracing::warn!(from = %msg.delivered_from.fmt_short(), "dropping message: {e}");
+                        continue;
+                    }
                 }
-            },
+            }
             Ok(GossipEvent::Lagged) => {
                 tracing::warn!("gossip receiver lagged; some events were missed");
                 continue;
@@ -454,6 +497,25 @@ async fn room_loop(mut ctx: RoomCtx, mut receiver: GossipReceiver) {
         if ctx.out.send(ui_event).await.is_err() {
             break; // UI is gone
         }
+    }
+}
+
+fn message_event(
+    room: RoomId,
+    from: EndpointId,
+    text: String,
+    mut mentions: Vec<EndpointId>,
+    action: bool,
+    sent_at: SystemTime,
+) -> Event {
+    mentions.truncate(MAX_MENTIONS); // don't trust peers to be reasonable
+    Event::Message {
+        room,
+        from,
+        text,
+        mentions,
+        action,
+        sent_at,
     }
 }
 
@@ -604,21 +666,61 @@ mod tests {
             .tx
             .send(Command::Send {
                 room,
-                text: "hello from carol".into(),
+                text: "hello from carol @alice".into(),
+                mentions: vec![alice.id],
+                action: false,
             })
             .await
             .unwrap();
         let carol_id = carol.id;
-        let from = wait_for(
+        let (from, mentions) = wait_for(
             "alice gets carol's message",
             &mut alice.events,
             |e| match e {
-                Event::Message { from, text, .. } if text == "hello from carol" => Some(*from),
+                Event::Message {
+                    from,
+                    text,
+                    mentions,
+                    ..
+                } if text == "hello from carol @alice" => Some((*from, mentions.clone())),
                 _ => None,
             },
         )
         .await;
         assert_eq!(from, carol_id);
+        assert_eq!(mentions, vec![alice.id]);
+
+        // /nick: Carol renames, and Alice hears the new name.
+        carol
+            .tx
+            .send(Command::SetNickname("caroline".into()))
+            .await
+            .unwrap();
+        wait_for(
+            "alice hears carol's new name",
+            &mut alice.events,
+            |e| match e {
+                Event::Member { id, name, .. } if *id == carol_id && name == "caroline" => Some(()),
+                _ => None,
+            },
+        )
+        .await;
+
+        // /me: Bob's action arrives flagged as an action.
+        bob.tx
+            .send(Command::Send {
+                room,
+                text: "waves".into(),
+                mentions: vec![],
+                action: true,
+            })
+            .await
+            .unwrap();
+        wait_for("alice gets bob's action", &mut alice.events, |e| match e {
+            Event::Message { text, action, .. } if text == "waves" => action.then_some(()),
+            _ => None,
+        })
+        .await;
 
         // Leaving is announced to the others.
         bob.tx.send(Command::Leave { room }).await.unwrap();

@@ -1,0 +1,6 @@
+# Code signing policy
+
+Windows release builds of `iridium` are code-signed, including the Windows installer itself and the `iridium`
+application binary packaged inside the installer.
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/?utm_source=foundation&utm_medium=github&utm_campaign=gitextension).
