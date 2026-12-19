@@ -1,4 +1,5 @@
 #define AppName "Iridium"
+#define AppId "{{5f830513-606c-472b-9f8f-b1ac709d2c12}"
 #define AppPublisher "Octoberware"
 #define AppExeName "iridium.exe"
 #define AppVersion GetEnv("IRIDIUM_VERSION")
