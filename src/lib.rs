@@ -24,6 +24,8 @@ pub fn init_logging() {
         .init();
 }
 
+/// Main run loop for the application
+///
 /// # Errors
 ///
 /// Will return an error if any iced setup fails
