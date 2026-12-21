@@ -1,10 +1,17 @@
+<p align="center">
+    <img
+      src="assets/logo.png"
+      height="150px"
+    />
+</p>
+
 <h1 align="center">
   <img
     src="https://raw.githubusercontent.com/catppuccin/catppuccin/main/assets/misc/transparent.png"
     height="30"
     width="0px"
   />
-  ✨ iridium
+  iridium
   <img
     src="https://raw.githubusercontent.com/catppuccin/catppuccin/main/assets/misc/transparent.png"
     height="30"
