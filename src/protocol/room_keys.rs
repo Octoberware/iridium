@@ -2,7 +2,10 @@ use std::fmt;
 
 use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::KeyInit;
+use iroh_gossip::TopicId;
 use serde::{Deserialize, Serialize};
+
+const HISTORY_NAMESPACE_CONTEXT: &str = "iridium 2026-12 room history namesapce v1";
 
 /// Symmetric key shared by everyone who holds the room's invite ticket.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -17,6 +20,13 @@ impl RoomKey {
         // Built from the fixed-size array, so the key length can't be wrong
         // (unlike `new_from_slice`, which has to check it at runtime).
         XChaCha20Poly1305::new(&self.0.into())
+    }
+
+    pub(crate) fn history_namespace_seed(&self, topic: &TopicId) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new_derive_key(HISTORY_NAMESPACE_CONTEXT);
+        hasher.update(&self.0);
+        hasher.update(topic.as_bytes());
+        *hasher.finalize().as_bytes()
     }
 }
 

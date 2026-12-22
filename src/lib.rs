@@ -3,9 +3,11 @@ use tracing_subscriber::EnvFilter;
 mod app;
 mod appearance;
 mod composer;
+mod identity;
 mod model;
 mod net;
 mod protocol;
+mod store;
 mod ui;
 
 pub const VERSION_AND_GIT_HASH: &str = match option_env!("VERSION_AND_GIT_HASH") {

@@ -18,6 +18,6 @@ pub mod messages;
 pub mod room_keys;
 pub mod tickets;
 
-pub use messages::Payload;
+pub use messages::{Envelope, MessageId, Payload};
 pub use room_keys::RoomKey;
 pub use tickets::Ticket;

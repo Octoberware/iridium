@@ -7,6 +7,7 @@ use iced::widget;
 use iroh::EndpointId;
 
 use crate::net::RoomId;
+use crate::protocol::MessageId;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Status {
@@ -31,6 +32,7 @@ pub enum Author {
 
 #[derive(Debug, Clone)]
 pub struct Line {
+    pub id: MessageId,
     pub author: Author,
     pub text: String,
     pub at: DateTime<Local>,
@@ -49,6 +51,7 @@ pub struct Room {
     pub lines: Vec<Line>,
     /// Display names announced by members (id -> name)
     pub members: HashMap<EndpointId, String>,
+    pub known_names: HashMap<EndpointId, String>,
     /// Peers we are directly connected to in this room's gossip swarm
     pub neighbors: HashSet<EndpointId>,
     pub unread: usize,
@@ -60,7 +63,7 @@ pub struct Room {
     /// take priority over same-named members when resolving the draft
     pub picked: Vec<(EndpointId, String)>,
     /// Spoilers that were clicked open: (line index, spoiler number)
-    pub revealed: HashSet<(usize, usize)>,
+    pub revealed: HashSet<(MessageId, usize)>,
     /// So the composer can be focused after completing a mention
     pub composer: widget::Id,
     /// Most recent invite ticket the user generated, shown for manual copying
@@ -74,6 +77,7 @@ impl Room {
             name,
             lines: Vec::new(),
             members: HashMap::new(),
+            known_names: HashMap::new(),
             neighbors: HashSet::new(),
             unread: 0,
             highlights: 0,
@@ -87,6 +91,7 @@ impl Room {
 
     pub fn push(&mut self, author: Author, text: impl Into<String>, at: DateTime<Local>) {
         self.push_line(Line {
+            id: MessageId::random(),
             author,
             text: text.into(),
             at,
@@ -97,7 +102,8 @@ impl Room {
     }
 
     pub fn push_line(&mut self, line: Line) {
-        self.lines.push(line);
+        let at = self.lines.partition_point(|l| l.at <= line.at);
+        self.lines.insert(at, line);
     }
 
     pub fn system(&mut self, text: impl Into<String>) {
@@ -112,6 +118,7 @@ impl Room {
     pub fn name_of(&self, id: &EndpointId) -> String {
         self.members
             .get(id)
+            .or_else(|| self.known_names.get(id))
             .cloned()
             .unwrap_or_else(|| short_id(id))
     }

@@ -11,6 +11,8 @@ use iroh::EndpointId;
 use crate::composer::command::{self, Command, Parsed};
 use crate::model::{Author, Line, Room, Status};
 use crate::net::{self, RoomId};
+use crate::protocol::MessageId;
+use crate::store::ChatMessage;
 use crate::{
     appearance::theme,
     composer::{emoji, mention},
@@ -46,8 +48,8 @@ pub enum Message {
     PickSuggestion(RoomId, usize),
     /// Keys that drive the autocomplete list.
     CompletionKey(CompletionKey),
-    /// A spoiler was clicked: (room, line index, spoiler number).
-    RevealSpoiler(RoomId, usize, usize),
+    /// A spoiler was clicked: (room, message ID, spoiler number).
+    RevealSpoiler(RoomId, MessageId, usize),
     Invite(RoomId),
     DismissInvite(RoomId),
     Leave(RoomId),
@@ -279,9 +281,9 @@ impl App {
                 }
             }
             Message::CompletionKey(action) => return self.on_completion_key(action),
-            Message::RevealSpoiler(room, line, spoiler) => {
+            Message::RevealSpoiler(room, id, spoiler) => {
                 if let Some(r) = self.room_mut(&room) {
-                    r.revealed.insert((line, spoiler));
+                    r.revealed.insert((id, spoiler));
                 }
             }
             Message::Invite(room) => self.send(net::Command::Invite { room }),
@@ -379,7 +381,9 @@ impl App {
             .collect();
         let mentions = mention::resolve(&text, &candidates);
 
+        let id = MessageId::random();
         r.push_line(Line {
+            id,
             author: Author::Me,
             text: text.clone(),
             at: Local::now(),
@@ -390,6 +394,7 @@ impl App {
         r.picked.clear();
         self.send(net::Command::Send {
             room,
+            id,
             text,
             mentions,
             action,
@@ -430,6 +435,7 @@ impl App {
                     r.revealed.clear();
                     r.system("Cleared on this device. Other members still have their copies.");
                 }
+                self.send(net::Command::Clear { room });
             }
             Command::Create(name) => self.send(net::Command::CreateRoom { name }),
             Command::Join(ticket) => self.send(net::Command::JoinRoom { ticket }),
@@ -588,7 +594,19 @@ impl App {
     fn on_net_event(&mut self, event: net::Event) -> Task<Message> {
         use net::Event as E;
         match event {
-            E::Ready(tx) => self.commands = Some(tx),
+            E::Ready { commands, nickname } => {
+                self.commands = Some(commands);
+
+                if let Some(nickname) = nickname
+                    && self.status == Status::Idle
+                {
+                    self.nickname = nickname;
+                    self.status = Status::Starting;
+                    self.send(net::Command::Start {
+                        nickname: self.nickname.clone(),
+                    });
+                }
+            }
             E::Started { id } => self.status = Status::Online { id },
             E::Error(e) => {
                 if self.status == Status::Starting {
@@ -598,15 +616,23 @@ impl App {
                 }
             }
 
-            E::RoomOpened { room, name } => {
-                let mut r = Room::new(room, name.clone());
-                r.system(format!("Joined {name}. Messages are end-to-end encrypted and live only on members' devices."));
-                r.system("Use \"invite\" in the title bar to copy an invite for someone else.");
-                self.rooms.push(r);
-                if let Some(state) = self.panes.get_mut(self.focus) {
-                    state.room = Some(room);
+            E::RoomOpened {
+                room,
+                name,
+                restored,
+            } => return self.on_room_opened(room, &name, restored),
+            E::History {
+                room,
+                messages,
+                names,
+            } => {
+                let lines: Vec<Line> = messages.into_iter().map(|m| self.line_for(m)).collect();
+                if let Some(r) = self.room_mut(&room) {
+                    r.known_names.extend(names);
+                    for line in lines {
+                        r.push_line(line);
+                    }
                 }
-                return self.focus_composer(room);
             }
             E::RoomClosed(room) => {
                 self.rooms.retain(|r| r.id != room);
@@ -624,39 +650,10 @@ impl App {
                 return iced::clipboard::write(ticket);
             }
 
-            E::Message {
-                room,
-                from,
-                text,
-                mentions,
-                action,
-                sent_at,
-            } => {
-                let visible = self.is_visible(room);
-                let highlight = match &self.status {
-                    Status::Online { id } => mentions.contains(id),
-                    _ => false,
-                };
-                if let Some(r) = self.room_mut(&room) {
-                    let at = DateTime::<Local>::from(sent_at);
-                    r.push_line(Line {
-                        author: Author::Peer(from),
-                        text,
-                        at,
-                        mentions,
-                        highlight,
-                        action,
-                    });
-                    if !visible {
-                        r.unread = r.unread.saturating_add(1);
-                        if highlight {
-                            r.highlights = r.highlights.saturating_add(1);
-                        }
-                    }
-                }
-            }
+            E::Message { room, message } => self.on_message(room, message),
             E::Member { room, id, name } => {
                 if let Some(r) = self.room_mut(&room) {
+                    r.known_names.insert(id, name.clone());
                     match r.members.insert(id, name.clone()) {
                         None => r.event(format!("→ {name} joined")),
                         Some(old) if old != name => {
@@ -664,6 +661,11 @@ impl App {
                         }
                         Some(_) => {}
                     }
+                }
+            }
+            E::Name { room, id, name } => {
+                if let Some(r) = self.room_mut(&room) {
+                    r.known_names.insert(id, name);
                 }
             }
             E::MemberLeft { room, id } => {
@@ -685,6 +687,67 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    fn on_room_opened(&mut self, room: RoomId, name: &str, restored: bool) -> Task<Message> {
+        let mut r = Room::new(room, name.to_owned());
+        if !restored {
+            r.system(format!("Joined {name}. All messages are e2e encrypted and are stored locally on users' devices."));
+            r.system("Use \"invite\" in the toolbar to get an invite code.");
+        }
+
+        self.rooms.push(r);
+
+        if let Some(state) = self.panes.get_mut(self.focus)
+            && (!restored || state.room.is_none())
+        {
+            state.room = Some(room);
+        }
+
+        self.focus_composer(room)
+    }
+
+    fn on_message(&mut self, room: RoomId, message: ChatMessage) {
+        let visible = self.is_visible(room);
+        let line = self.line_for(message);
+        let highlight = line.highlight;
+        if let Some(r) = self.room_mut(&room) {
+            r.push_line(line);
+            if !visible {
+                r.unread = r.unread.saturating_add(1);
+                if highlight {
+                    r.highlights = r.highlights.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn line_for(&self, message: ChatMessage) -> Line {
+        let me = match &self.status {
+            Status::Online { id } => Some(*id),
+            _ => None,
+        };
+
+        let ChatMessage {
+            id,
+            from,
+            text,
+            mentions,
+            action,
+            sent_at,
+        } = message;
+
+        let mine = me == Some(from);
+
+        Line {
+            id,
+            author: if mine { Author::Me } else { Author::Peer(from) },
+            text,
+            at: DateTime::<Local>::from(sent_at),
+            highlight: !mine && me.is_some_and(|me| mentions.contains(&me)),
+            mentions,
+            action,
+        }
     }
 
     // ==================================================================
@@ -779,8 +842,20 @@ mod tests {
         let _ = app.update(Message::Net(net::Event::RoomOpened {
             room,
             name: format!("room {n}"),
+            restored: false,
         }));
         room
+    }
+
+    fn chat(from: EndpointId, text: &str, mentions: Vec<EndpointId>) -> ChatMessage {
+        ChatMessage {
+            id: MessageId::random(),
+            from,
+            text: text.into(),
+            mentions,
+            action: false,
+            sent_at: SystemTime::now(),
+        }
     }
 
     fn receive(app: &mut App, room: RoomId) {
@@ -790,11 +865,7 @@ mod tests {
     fn receive_mentioning(app: &mut App, room: RoomId, mentions: Vec<EndpointId>) {
         let _ = app.update(Message::Net(net::Event::Message {
             room,
-            from: SecretKey::generate().public(),
-            text: "hi".into(),
-            mentions,
-            action: false,
-            sent_at: SystemTime::now(),
+            message: chat(SecretKey::generate().public(), "hi", mentions),
         }));
     }
 

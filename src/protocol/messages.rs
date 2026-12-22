@@ -13,35 +13,105 @@ use crate::protocol::room_keys::RoomKey;
 const NONCE_LEN: usize = 24;
 
 /// What members say to each other. Add variants here as features grow
-/// (edits, reactions, history sync…); old clients will fail to decode
+/// (edits, reactions, history sync...); old clients will fail to decode
 /// unknown variants and simply ignore them.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Payload {
-    /// Announces (or re-announces) our display name.
+    /// Announces (or re-announces) current user's display name
     Hello { name: String },
     Chat {
         text: String,
         /// Members this message @-mentions, by key. Keys, not names, because
-        /// display names aren't unique.
+        /// display names aren't unique
         mentions: Vec<PublicKey>,
     },
     /// Polite goodbye when leaving a room.
     Bye,
     /// `/me waves`: shown as "* name waves". Added after the variants above
-    /// so plain chat stays readable by builds that predate it.
+    /// so plain chat stays readable by builds that predate it
     Action {
         text: String,
         mentions: Vec<PublicKey>,
     },
 }
 
-#[derive(Serialize, Deserialize)]
-struct Envelope {
-    payload: Payload,
-    sent_at_ms: u64,
-    /// Gossip de-duplicates by content hash; the nonce keeps two identical
-    /// messages ("ok", "ok") from being collapsed into one.
-    nonce: [u8; 16],
+/// Unique id of one message, chosen at random by its sender. Edits,
+/// reactions, replies, history sync and spoiler state all refer to it
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MessageId([u8; 16]);
+
+impl MessageId {
+    pub fn random() -> Self {
+        Self(rand::random())
+    }
+
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    /// Lowercase hex, 32 characters
+    pub fn to_hex(self) -> String {
+        data_encoding::HEXLOWER.encode(&self.0)
+    }
+}
+
+impl fmt::Debug for MessageId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "MessageId({})", self.to_hex())
+    }
+}
+
+/// What gets signed: the payload plus its id and send time.
+///
+/// The `id` field sits where earlier builds had a random `nonce` of the same
+/// size, so the wire format is unchanged and older peers still interoperate.
+/// It also keeps two identical messages ("ok", "ok") from being collapsed
+/// into one by gossip, which de-duplicates by content hash
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub payload: Payload,
+    pub sent_at_ms: u64,
+    pub id: MessageId,
+}
+
+impl Envelope {
+    /// A new message with the given id, stamped with the current time
+    pub fn new(id: MessageId, payload: Payload) -> Self {
+        Self {
+            payload,
+            sent_at_ms: now_ms(),
+            id,
+        }
+    }
+
+    /// A new message with a fresh random id.
+    pub fn fresh(payload: Payload) -> Self {
+        Self::new(MessageId::random(), payload)
+    }
+
+    pub fn sent_at(&self) -> SystemTime {
+        system_time(self.sent_at_ms)
+    }
+}
+
+/// Milliseconds since the Unix epoch, or 0 if the clock is before it
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or_default()
+}
+
+/// A timestamp too far in the future to represent falls back to the epoch
+pub fn system_time(ms: u64) -> SystemTime {
+    UNIX_EPOCH
+        .checked_add(Duration::from_millis(ms))
+        .unwrap_or(UNIX_EPOCH)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,12 +121,11 @@ struct Signed {
     signature: Vec<u8>,
 }
 
-/// A message that decrypted and verified correctly.
+/// A message that decrypted and verified correctly
 #[derive(Debug, Clone)]
 pub struct Incoming {
     pub from: PublicKey,
-    pub payload: Payload,
-    pub sent_at: SystemTime,
+    pub envelope: Envelope,
 }
 
 #[derive(Debug)]
@@ -104,18 +173,9 @@ pub fn encode(
     secret: &SecretKey,
     key: &RoomKey,
     topic: &TopicId,
-    payload: Payload,
+    envelope: &Envelope,
 ) -> Result<Bytes, EncodeError> {
-    let envelope = Envelope {
-        payload,
-        sent_at_ms: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| u64::try_from(d.as_millis()).ok())
-            .unwrap_or_default(),
-        nonce: rand::random(),
-    };
-    let data = postcard::to_stdvec(&envelope).map_err(EncodeError::Serialize)?;
+    let data = postcard::to_stdvec(envelope).map_err(EncodeError::Serialize)?;
     let signature = secret.sign(&data).to_bytes().to_vec();
     let signed = Signed {
         from: secret.public(),
@@ -171,11 +231,7 @@ pub fn decode(key: &RoomKey, topic: &TopicId, bytes: &[u8]) -> Result<Incoming, 
     let envelope: Envelope = postcard::from_bytes(&signed.data).map_err(DecodeError::Format)?;
     Ok(Incoming {
         from: signed.from,
-        payload: envelope.payload,
-        // A timestamp too far in the future to represent falls back to the epoch.
-        sent_at: UNIX_EPOCH
-            .checked_add(Duration::from_millis(envelope.sent_at_ms))
-            .unwrap_or(UNIX_EPOCH),
+        envelope,
     })
 }
 
@@ -201,36 +257,28 @@ mod tests {
             text: "hi @ana".into(),
             mentions: vec![mentioned],
         };
-        let wire = encode(&me, &key, &t, chat.clone()).unwrap();
+        let envelope = Envelope::fresh(chat.clone());
+        let wire = encode(&me, &key, &t, &envelope).unwrap();
         let msg = decode(&key, &t, &wire).unwrap();
         assert_eq!(msg.from, me.public());
-        assert_eq!(msg.payload, chat);
+        assert_eq!(msg.envelope, envelope);
+        assert_eq!(msg.envelope.payload, chat);
     }
 
     #[test]
     fn identical_messages_differ_on_the_wire() {
         let me = SecretKey::generate();
         let (key, t) = (RoomKey::generate(), topic());
-        let a = encode(
-            &me,
-            &key,
-            &t,
-            Payload::Chat {
+        let ok = || {
+            Envelope::fresh(Payload::Chat {
                 text: "ok".into(),
                 mentions: vec![],
-            },
-        )
-        .unwrap();
-        let b = encode(
-            &me,
-            &key,
-            &t,
-            Payload::Chat {
-                text: "ok".into(),
-                mentions: vec![],
-            },
-        )
-        .unwrap();
+            })
+        };
+        let (a, b) = (ok(), ok());
+        assert_ne!(a.id, b.id, "every message gets its own id");
+        let a = encode(&me, &key, &t, &a).unwrap();
+        let b = encode(&me, &key, &t, &b).unwrap();
         assert_ne!(a, b);
     }
 
@@ -238,7 +286,7 @@ mod tests {
     fn wrong_key_or_room_is_rejected() {
         let me = SecretKey::generate();
         let (key, t) = (RoomKey::generate(), topic());
-        let wire = encode(&me, &key, &t, Payload::Bye).unwrap();
+        let wire = encode(&me, &key, &t, &Envelope::fresh(Payload::Bye)).unwrap();
         assert!(matches!(
             decode(&RoomKey::generate(), &t, &wire),
             Err(DecodeError::Decrypt)
@@ -253,7 +301,9 @@ mod tests {
     fn tampering_is_rejected() {
         let me = SecretKey::generate();
         let (key, t) = (RoomKey::generate(), topic());
-        let mut wire = encode(&me, &key, &t, Payload::Bye).unwrap().to_vec();
+        let mut wire = encode(&me, &key, &t, &Envelope::fresh(Payload::Bye))
+            .unwrap()
+            .to_vec();
         let last = wire.len() - 1;
         wire[last] ^= 1;
         assert!(decode(&key, &t, &wire).is_err());

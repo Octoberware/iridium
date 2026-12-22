@@ -15,6 +15,7 @@ use crate::app::{App, Message, PaneState, PromptKind, Suggestion};
 use crate::composer::markdown::{self, Style};
 use crate::model::{Author, Line, Room, short_id};
 use crate::net::RoomId;
+use crate::protocol::MessageId;
 use crate::{appearance::theme, composer::mention};
 
 const SIDEBAR_WIDTH: f32 = 190.0;
@@ -293,10 +294,12 @@ fn room_body<'a>(
     room: &'a Room,
     show_members: bool,
 ) -> Element<'a, Message> {
-    let lines = room.lines.iter().enumerate().fold(
-        column![].spacing(2).padding([6, 10]),
-        |col, (index, line)| col.push(line_view(app, me, room, index, line)),
-    );
+    let lines = room
+        .lines
+        .iter()
+        .fold(column![].spacing(2).padding([6, 10]), |col, line| {
+            col.push(line_view(app, me, room, line))
+        });
     let messages = scrollable(lines)
         .direction(thin_scrollbar())
         .style(theme::scrollable::thin)
@@ -446,7 +449,6 @@ fn line_view<'a>(
     app: &'a App,
     me: &EndpointId,
     room: &'a Room,
-    index: usize,
     line: &'a Line,
 ) -> Element<'a, Message> {
     let time = text(line.at.format("%R").to_string()).style(theme::text::timestamp);
@@ -458,7 +460,7 @@ fn line_view<'a>(
 
     if let Some((nick, color)) = author {
         let nick = text(nick).style(theme::text::nickname(color));
-        let body = body_view(app, me, room, index, line);
+        let body = body_view(app, me, room, line);
         let row = if line.action {
             row![
                 time,
@@ -490,8 +492,8 @@ fn line_view<'a>(
     }
 }
 
-/// Clicking a hidden spoiler reveals it: (room, line index, spoiler number).
-type SpoilerLink = (RoomId, usize, usize);
+/// Clicking a hidden spoiler reveals it: (room, message ID, spoiler number).
+type SpoilerLink = (RoomId, MessageId, usize);
 
 /// Message text with markdown styling, `@mentions` in the mentioned member's
 /// colour (bold when it's you), and click-to-reveal spoilers.
@@ -499,7 +501,6 @@ fn body_view<'a>(
     app: &'a App,
     me: &EndpointId,
     room: &'a Room,
-    index: usize,
     line: &'a Line,
 ) -> Element<'a, Message> {
     let body = line.text.as_str();
@@ -531,8 +532,8 @@ fn body_view<'a>(
         for (range, mentioned) in split_by_mentions(segment.range, &mentions) {
             if let Some(slice) = body.get(range) {
                 let spoiler = segment.style.spoiler.map(|n| {
-                    let hidden = !room.revealed.contains(&(index, n));
-                    (hidden, (room.id, index, n))
+                    let hidden = !room.revealed.contains(&(line.id, n));
+                    (hidden, (room.id, line.id, n))
                 });
                 spans.push(styled_span(slice, segment.style, mentioned, me, spoiler));
             }
@@ -540,7 +541,7 @@ fn body_view<'a>(
     }
 
     rich_text(spans)
-        .on_link_click(|(room, line, spoiler)| Message::RevealSpoiler(room, line, spoiler))
+        .on_link_click(|(room, id, spoiler)| Message::RevealSpoiler(room, id, spoiler))
         .width(Fill)
         .into()
 }
