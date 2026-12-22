@@ -3,8 +3,4 @@ allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
 
-# The oldest toolchain CI lints with ("stable minus 3 releases" in
-# .github/workflows/build.yml). Clippy won't suggest APIs newer than this,
-# so a fix applied from a newer local or nightly toolchain still builds in CI.
-# Raise it when the CI toolchain moves forward.
 msrv = "1.97"

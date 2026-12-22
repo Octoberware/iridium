@@ -12,7 +12,14 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 data-encoding = "2.11.1"
 emojis = "0.9"
 futures = "0.3.34"
-iced = { version = "0.14", features = ["tokio"] }
+iced = { version = "0.14", features = [
+    "tokio",
+    "advanced",
+    "image",
+    "svg",
+    "x11",
+    "highlighter",
+] }
 iroh = "1"
 iroh-gossip = "0.103"
 n0-future = "0.3.2"
@@ -22,6 +29,9 @@ serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+iced = { version = "0.14", features = ["sysinfo"]}
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0.2"
