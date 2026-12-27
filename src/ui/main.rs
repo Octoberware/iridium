@@ -151,6 +151,11 @@ fn bottom_actions(app: &App) -> Element<'_, Message> {
                 .style(theme::button::secondary)
                 .padding([3, 6])
                 .on_press(Message::OpenPrompt(PromptKind::Join)),
+            Space::new().width(Fill),
+            button(text("about").size(12))
+                .style(theme::button::secondary)
+                .padding([3, 6])
+                .on_press(Message::OpenAbout),
         ]
         .spacing(4)
         .into();

@@ -44,9 +44,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .spacing(12)
     .width(Length::Fixed(340.0));
 
-    container(center(form))
-        .style(theme::container::general)
-        .width(Fill)
-        .height(Fill)
-        .into()
+    let about = button(text("about").size(12))
+        .style(theme::button::secondary)
+        .padding([3, 6])
+        .on_press(Message::OpenAbout);
+
+    container(column![
+        center(form),
+        container(about).align_right(Fill).padding(6)
+    ])
+    .style(theme::container::general)
+    .width(Fill)
+    .height(Fill)
+    .into()
 }

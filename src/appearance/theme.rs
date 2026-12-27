@@ -266,6 +266,27 @@ pub mod container {
         }
     }
 
+    /// Dims the screen behind a modal
+    pub fn backdrop(_: &Theme) -> Style {
+        Style {
+            background: Some(Background::Color(Color::BLACK.scale_alpha(0.6))),
+            ..Style::default()
+        }
+    }
+
+    pub fn modal(_: &Theme) -> Style {
+        Style {
+            background: Some(Background::Color(GENERAL_BG)),
+            text_color: Some(TEXT),
+            border: Border {
+                radius: 6.0.into(),
+                width: 1.0,
+                color: BORDER_FOCUSED,
+            },
+            ..Style::default()
+        }
+    }
+
     /// A message line that mentions the current user
     pub fn highlight(_: &Theme) -> Style {
         Style {

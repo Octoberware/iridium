@@ -4,7 +4,7 @@ use chrono::{DateTime, Local};
 use futures::channel::mpsc;
 use iced::keyboard::{self, key};
 use iced::widget::pane_grid::{self, Pane};
-use iced::widget::{self, operation};
+use iced::widget::{self, operation, stack};
 use iced::{Element, Subscription, Task, Theme, event, window};
 use iroh::EndpointId;
 
@@ -32,6 +32,10 @@ pub enum Message {
     SubmitPrompt,
     CancelPrompt,
     DismissError,
+
+    // About window
+    OpenAbout,
+    CloseAbout,
 
     // Panes
     PaneClicked(Pane),
@@ -134,6 +138,7 @@ pub struct App {
     /// The sidebar form's text field, focused when the form opens
     pub prompt_input: widget::Id,
     pub error: Option<String>,
+    pub about_open: bool,
     pub completion: CompletionState,
 
     /// Channel into the network worker; `None` until it reports `Ready`
@@ -184,6 +189,7 @@ impl App {
             prompt: None,
             prompt_input: widget::Id::unique(),
             error: None,
+            about_open: false,
             completion: CompletionState::default(),
             commands: None,
         };
@@ -229,6 +235,9 @@ impl App {
             Message::SubmitPrompt => self.submit_prompt(),
             Message::CancelPrompt => self.prompt = None,
             Message::DismissError => self.error = None,
+
+            Message::OpenAbout => self.about_open = true,
+            Message::CloseAbout => return self.close_about(),
 
             Message::PaneClicked(pane) => {
                 self.focus_pane(pane);
@@ -297,6 +306,13 @@ impl App {
             Message::Net(event) => return self.on_net_event(event),
         }
         Task::none()
+    }
+
+    /// Hide the About window and go back to typing in the focused room
+    fn close_about(&mut self) -> Task<Message> {
+        self.about_open = false;
+        self.focused_room()
+            .map_or_else(Task::none, |room| self.focus_composer(room))
     }
 
     fn submit_prompt(&mut self) {
@@ -550,8 +566,12 @@ impl App {
         ])
     }
 
-    /// Put the cursor in a room's message box.
+    /// Put the cursor in a room's message box. Does nothing while the About
+    /// window covers it; closing that window calls this again.
     fn focus_composer(&self, room: RoomId) -> Task<Message> {
+        if self.about_open {
+            return Task::none();
+        }
         self.room(&room).map_or_else(Task::none, |r| {
             Task::batch([
                 operation::focus(r.composer.clone()),
@@ -561,6 +581,15 @@ impl App {
     }
 
     fn on_completion_key(&mut self, action: CompletionKey) -> Task<Message> {
+        // The About window covers the composer, so it takes Escape and keeps the
+        // other keys away from the autocomplete list.
+        if self.about_open {
+            return if action == CompletionKey::Dismiss {
+                self.close_about()
+            } else {
+                Task::none()
+            };
+        }
         let Some(room) = self.completion.room else {
             return Task::none();
         };
@@ -817,9 +846,15 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        match &self.status {
+        let screen = match &self.status {
             Status::Online { id } => ui::main::view(self, id),
             _ => ui::welcome::view(self),
-        }
+        };
+
+        // Always a stack, so opening the About window doesn't change the shape
+        // of the widget tree and reset the scroll positions below it.
+        stack![screen]
+            .push(self.about_open.then(ui::about::view))
+            .into()
     }
 }

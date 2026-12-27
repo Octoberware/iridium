@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::path::Path;
 use std::process::Command;
 
 const VERSION: &str = include_str!("./VERSION");
@@ -17,12 +18,18 @@ fn main() {
     println!("cargo:rerun-if-changed=./VERSION");
     println!("cargo:rustc-env=VERSION={VERSION}");
 
-    let git_hash = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|x| String::from_utf8(x.stdout).ok())
+    // Rebuild when HEAD moves (commit, checkout, reset), otherwise incremental
+    // builds keep reporting the commit they were first built from. A missing
+    // file would make Cargo rerun this script every time, so skip those.
+    for file in ["HEAD", "logs/HEAD"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", file])
+            && Path::new(&path).exists()
+        {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+
+    let git_hash = git(&["rev-parse", "HEAD"])
         .or_else(|| option_env!("").map(std::string::ToString::to_string));
 
     let ver_string = format!("{MAJOR}.{MINOR}.{PATCH}");
@@ -35,4 +42,20 @@ fn main() {
     };
 
     println!("cargo:rustc-env=VERSION_AND_GIT_HASH={version}");
+
+    if let Some(short_hash) = git_hash.as_deref().and_then(|hash| hash.get(..8)) {
+        println!("cargo:rustc-env=GIT_HASH={short_hash}");
+    }
+}
+
+/// Trimmed output of a git command, or `None` if git or the repository is
+/// missing (e.g. when building from a source archive)
+fn git(args: &[&str]) -> Option<String> {
+    Command::new("git")
+        .args(args)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|output| output.trim().to_owned())
 }
