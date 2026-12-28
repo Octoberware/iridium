@@ -64,13 +64,13 @@ pub struct ChatMessage {
     pub sent_at: SystemTime,
 }
 
-/// A room we have joined, with what's needed to join it again.
+/// A room the user has joined with what is needed to join it again
 #[derive(Debug, Clone)]
 pub struct SavedRoom {
     pub topic: TopicId,
     pub name: String,
     pub key: RoomKey,
-    /// Bootstrap peers from the invite we joined with
+    /// Bootstrap peers from the invite the user joined with
     pub peers: Vec<EndpointAddr>,
 }
 
@@ -79,16 +79,16 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open (creating if needed) the database at `path`.
+    /// Open (creating if needed) the database at `path`
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("opening database {}", path.display()))?;
-        // WAL keeps writes from the network worker from blocking reads.
+        // WAL keeps writes from the network worker from blocking reads
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn)
     }
 
-    /// A throwaway database, used when the real one can't be opened.
+    /// A throwaway database, used when the real one cannot be opened
     pub fn memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -118,7 +118,9 @@ impl Store {
         Ok(())
     }
 
-    // ---- profile -------------------------------------------------------
+    //
+    // Profile
+    //
 
     pub fn nickname(&self) -> Result<Option<String>> {
         self.setting(NICKNAME)
@@ -146,7 +148,9 @@ impl Store {
         Ok(())
     }
 
-    // ---- rooms ---------------------------------------------------------
+    //
+    // Rooms
+    //
 
     /// Rooms to rejoin on start, in the order they were joined.
     pub fn rooms(&self) -> Result<Vec<SavedRoom>> {
@@ -203,7 +207,9 @@ impl Store {
         Ok(())
     }
 
-    // ---- members -------------------------------------------------------
+    //
+    // Members
+    //
 
     /// Remember a member's display name.
     pub fn set_name(&self, room: &RoomId, id: &EndpointId, name: &str) -> Result<()> {

@@ -10,11 +10,6 @@ mod protocol;
 mod store;
 mod ui;
 
-pub const VERSION_AND_GIT_HASH: &str = match option_env!("VERSION_AND_GIT_HASH") {
-    Some(value) => value,
-    None => "unknown",
-};
-
 /// The release version, from the `VERSION` file
 pub const VERSION: &str = env!("VERSION");
 
