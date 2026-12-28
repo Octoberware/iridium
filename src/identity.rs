@@ -8,9 +8,12 @@ const SERVICE: &str = "com.octoberware.iridium";
 const ACCOUNT: &str = "identity";
 const FALLBACK_FILE: &str = "identity.key";
 
+/// Used to distinguish from where the identity was loaded
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Location {
+    /// Operating system keychain
     Keychain,
+    /// Identity file
     File,
 }
 

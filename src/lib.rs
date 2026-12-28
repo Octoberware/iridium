@@ -10,7 +10,7 @@ mod protocol;
 mod store;
 mod ui;
 
-/// The release version, from the `VERSION` file
+/// The release version derived from the contents of the `VERSION` file
 pub const VERSION: &str = env!("VERSION");
 
 /// Short hash of the commit this build was made from
@@ -19,6 +19,7 @@ pub const GIT_HASH: &str = match option_env!("GIT_HASH") {
     None => "unknown",
 };
 
+/// Configures and initializes the `tracing` logs for this application
 pub fn init_logging() {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn,iridium=info"));

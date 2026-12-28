@@ -63,7 +63,7 @@ pub const BORDER_FOCUSED: Color = gb::DARK4;
 pub const TEXT: Color = gb::LIGHT1;
 pub const TEXT_SECONDARY: Color = gb::LIGHT4;
 pub const TIMESTAMP: Color = gb::GRAY;
-/// Joins, leaves and other "server" messages.
+/// Joins, leaves and other "server" messages
 pub const SERVER_MESSAGE: Color = gb::BRIGHT_YELLOW;
 pub const UNREAD: Color = gb::BRIGHT_ORANGE;
 pub const ACCENT: Color = gb::BRIGHT_YELLOW;
@@ -73,18 +73,18 @@ pub const SELECTION: Color = gb::DARK2;
 /// `inline code`
 pub const CODE: Color = gb::BRIGHT_AQUA;
 pub const CODE_BG: Color = gb::DARK1;
-/// ||spoilers|| are drawn as a solid block until clicked.
+/// ||spoilers|| are drawn as a solid block until clicked
 pub const SPOILER: Color = gb::DARK2;
 pub const SPOILER_REVEALED_BG: Color = gb::DARK1;
-/// Sidebar marker for rooms where someone mentioned you.
+/// Sidebar marker for rooms where someone mentioned the current user
 pub const HIGHLIGHT: Color = gb::BRIGHT_RED;
-/// Background tint behind lines that mention you.
+/// Background tint behind lines that mention the current user
 pub const HIGHLIGHT_BG: Color = Color {
     a: 0.10,
     ..gb::BRIGHT_YELLOW
 };
 
-/// Nicknames get one of these, picked by a hash of the member's key.
+/// Nicknames get one of these, picked by a hash of the member's key
 const NICK_COLORS: [Color; 7] = [
     gb::BRIGHT_RED,
     gb::BRIGHT_GREEN,
@@ -95,9 +95,9 @@ const NICK_COLORS: [Color; 7] = [
     gb::BRIGHT_ORANGE,
 ];
 
-// ============================================================================
+//
 // Fonts
-// ============================================================================
+//
 
 /// Iosevka Term
 pub const FONT: Font = Font::with_name("Iosevka Term");
@@ -122,9 +122,9 @@ pub const EMOJI_FONT: Font = Font::with_name("Apple Color Emoji");
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub const EMOJI_FONT: Font = Font::with_name("Noto Color Emoji");
 
-// ============================================================================
+//
 // Theme
-// ============================================================================
+//
 
 static THEME: LazyLock<Theme> = LazyLock::new(|| {
     Theme::custom(
