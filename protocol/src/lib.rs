@@ -21,3 +21,9 @@ pub mod tickets;
 pub use messages::{Envelope, MessageId, Payload};
 pub use room_keys::RoomKey;
 pub use tickets::Ticket;
+
+/// Identifies a member: the public half of their identity key
+pub use iroh::EndpointId;
+
+/// Identifies a room: the gossip topic its members share
+pub type RoomId = iroh_gossip::TopicId;

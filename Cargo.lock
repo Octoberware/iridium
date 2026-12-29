@@ -2911,32 +2911,65 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 name = "iridium"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "blake3",
- "bytes",
- "chacha20poly1305",
  "chrono",
- "data-encoding",
- "directories",
  "embed-resource 3.0.12",
  "emojis",
  "futures",
  "iced",
+ "iridium-net",
+ "iridium-protocol",
+ "iroh",
+ "tracing-subscriber",
+ "windows_exe_info",
+]
+
+[[package]]
+name = "iridium-net"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "data-encoding",
+ "directories",
+ "futures",
+ "iridium-protocol",
+ "iridium-store",
  "iroh",
  "iroh-blobs",
  "iroh-docs",
  "iroh-gossip",
- "keyring",
- "n0-future",
- "postcard",
  "rand 0.10.5",
- "rusqlite",
- "serde",
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
- "windows_exe_info",
+]
+
+[[package]]
+name = "iridium-protocol"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "chacha20poly1305",
+ "data-encoding",
+ "iroh",
+ "iroh-gossip",
+ "postcard",
+ "rand 0.10.5",
+ "serde",
+]
+
+[[package]]
+name = "iridium-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "iridium-protocol",
+ "iroh",
+ "keyring",
+ "postcard",
+ "rusqlite",
+ "tracing",
 ]
 
 [[package]]

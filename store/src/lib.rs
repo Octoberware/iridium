@@ -1,14 +1,13 @@
+pub mod identity;
+
 use std::path::Path;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use iroh::{EndpointAddr, EndpointId};
-use iroh_gossip::TopicId;
+use iridium_protocol::messages;
+use iridium_protocol::{EndpointId, MessageId, RoomId, RoomKey};
+use iroh::EndpointAddr;
 use rusqlite::{Connection, OptionalExtension, params};
-
-use crate::net::RoomId;
-use crate::protocol::RoomKey;
-use crate::protocol::messages::{self, MessageId};
 
 const MIGRATIONS: &[&str] = &[
     // 1: initial schema
@@ -67,7 +66,7 @@ pub struct ChatMessage {
 /// A room the user has joined with what is needed to join it again
 #[derive(Debug, Clone)]
 pub struct SavedRoom {
-    pub topic: TopicId,
+    pub topic: RoomId,
     pub name: String,
     pub key: RoomKey,
     /// Bootstrap peers from the invite the user joined with
@@ -80,6 +79,10 @@ pub struct Store {
 
 impl Store {
     /// Open (creating if needed) the database at `path`
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be opened or migrated
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("opening database {}", path.display()))?;
@@ -89,6 +92,10 @@ impl Store {
     }
 
     /// A throwaway database, used when the real one cannot be opened
+    ///
+    /// # Errors
+    ///
+    /// If `SQLite` cannot create the database
     pub fn memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -122,10 +129,20 @@ impl Store {
     // Profile
     //
 
+    /// The display name the user last chose
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read
     pub fn nickname(&self) -> Result<Option<String>> {
         self.setting(NICKNAME)
     }
 
+    /// Remember the display name the user chose
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written to
     pub fn set_nickname(&self, name: &str) -> Result<()> {
         self.set_setting(NICKNAME, name)
     }
@@ -153,6 +170,10 @@ impl Store {
     //
 
     /// Rooms to rejoin on start, in the order they were joined.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read
     pub fn rooms(&self) -> Result<Vec<SavedRoom>> {
         let mut stmt = self
             .conn
@@ -170,7 +191,7 @@ impl Store {
             let (topic, name, key, peers) = row?;
             let room = (|| -> Result<SavedRoom> {
                 Ok(SavedRoom {
-                    topic: TopicId::from_bytes(topic),
+                    topic: RoomId::from_bytes(topic),
                     name: name.clone(),
                     key: postcard::from_bytes(&key)?,
                     peers: postcard::from_bytes(&peers)?,
@@ -184,6 +205,11 @@ impl Store {
         Ok(rooms)
     }
 
+    /// Remember a room, or update it if it is already saved
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written to
     pub fn save_room(&self, room: &SavedRoom) -> Result<()> {
         self.conn.execute(
             "INSERT INTO rooms (topic, name, key, peers, joined_at) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -201,6 +227,10 @@ impl Store {
     }
 
     /// Forget a room, with its members and messages.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written to
     pub fn delete_room(&self, room: &RoomId) -> Result<()> {
         self.conn
             .execute("DELETE FROM rooms WHERE topic = ?1", [room.as_bytes()])?;
@@ -212,6 +242,10 @@ impl Store {
     //
 
     /// Remember a member's display name.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written to
     pub fn set_name(&self, room: &RoomId, id: &EndpointId, name: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO members (room, id, name) VALUES (?1, ?2, ?3)
@@ -223,6 +257,10 @@ impl Store {
 
     /// Note that we were directly connected to a member just now, so they
     /// can be tried first when rejoining.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written to
     pub fn touch_peer(&self, room: &RoomId, id: &EndpointId) -> Result<()> {
         self.conn.execute(
             "INSERT INTO members (room, id, last_seen) VALUES (?1, ?2, ?3)
@@ -233,6 +271,10 @@ impl Store {
     }
 
     /// Every display name we know for the room's members.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read
     pub fn names(&self, room: &RoomId) -> Result<Vec<(EndpointId, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name FROM members WHERE room = ?1 AND name IS NOT NULL ORDER BY name",
@@ -251,6 +293,10 @@ impl Store {
     }
 
     /// Members we were most recently connected to, newest first.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read
     pub fn recent_peers(&self, room: &RoomId, limit: usize) -> Result<Vec<EndpointId>> {
         let mut stmt = self.conn.prepare(
             "SELECT id FROM members WHERE room = ?1 AND last_seen > 0
@@ -272,6 +318,10 @@ impl Store {
 
     /// Add a message. Returns `false` if it was already stored, or if it is
     /// from before the room was last cleared, or the room isn't saved.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written to
     pub fn insert_message(&self, room: &RoomId, message: &ChatMessage) -> Result<bool> {
         let sent_at = sql_ms(to_ms(message.sent_at));
         let inserted = self.conn.execute(
@@ -292,6 +342,10 @@ impl Store {
     }
 
     /// The latest `limit` messages, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read
     pub fn recent_messages(&self, room: &RoomId, limit: usize) -> Result<Vec<ChatMessage>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, author, sent_at, action, text, mentions FROM (
@@ -329,6 +383,10 @@ impl Store {
 
     /// `/clear`: delete the room's messages on this device, and ignore any
     /// copies sent at or before `before` that history sync brings back
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written to
     pub fn clear_messages(&self, room: &RoomId, before: SystemTime) -> Result<()> {
         let before = sql_ms(to_ms(before));
         let tx = self.conn.unchecked_transaction()?;

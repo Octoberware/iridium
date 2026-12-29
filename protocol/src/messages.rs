@@ -8,7 +8,7 @@ use iroh::{PublicKey, SecretKey, Signature};
 use iroh_gossip::TopicId;
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::room_keys::RoomKey;
+use crate::room_keys::RoomKey;
 
 const NONCE_LEN: usize = 24;
 
@@ -41,19 +41,23 @@ pub enum Payload {
 pub struct MessageId([u8; 16]);
 
 impl MessageId {
+    #[must_use]
     pub fn random() -> Self {
         Self(rand::random())
     }
 
+    #[must_use]
     pub const fn from_bytes(bytes: [u8; 16]) -> Self {
         Self(bytes)
     }
 
+    #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }
 
     /// Lowercase hex, 32 characters
+    #[must_use]
     pub fn to_hex(self) -> String {
         data_encoding::HEXLOWER.encode(&self.0)
     }
@@ -80,6 +84,7 @@ pub struct Envelope {
 
 impl Envelope {
     /// A new message with the given id, stamped with the current time
+    #[must_use]
     pub fn new(id: MessageId, payload: Payload) -> Self {
         Self {
             payload,
@@ -88,17 +93,20 @@ impl Envelope {
         }
     }
 
-    /// A new message with a fresh random id.
+    /// A new message with a fresh random id
+    #[must_use]
     pub fn fresh(payload: Payload) -> Self {
         Self::new(MessageId::random(), payload)
     }
 
+    #[must_use]
     pub fn sent_at(&self) -> SystemTime {
         system_time(self.sent_at_ms)
     }
 }
 
 /// Milliseconds since the Unix epoch, or 0 if the clock is before it
+#[must_use]
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -108,6 +116,7 @@ pub fn now_ms() -> u64 {
 }
 
 /// A timestamp too far in the future to represent falls back to the epoch
+#[must_use]
 pub fn system_time(ms: u64) -> SystemTime {
     UNIX_EPOCH
         .checked_add(Duration::from_millis(ms))
@@ -169,6 +178,11 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// Sign a message then encrypt it
+///
+/// # Errors
+///
+/// If the message cannot be serialized or encrypted
 pub fn encode(
     secret: &SecretKey,
     key: &RoomKey,
@@ -202,6 +216,12 @@ pub fn encode(
     Ok(out.into())
 }
 
+/// Decrypt a message and check the signature
+///
+/// # Errors
+///
+/// If the bytes are malformed, were encrypted for another room (or with another key),
+/// or carry an invalid signature
 pub fn decode(key: &RoomKey, topic: &TopicId, bytes: &[u8]) -> Result<Incoming, DecodeError> {
     let (nonce, ciphertext) = bytes
         .split_first_chunk::<NONCE_LEN>()
@@ -237,7 +257,7 @@ pub fn decode(key: &RoomKey, topic: &TopicId, bytes: &[u8]) -> Result<Incoming, 
 
 #[cfg(test)]
 mod tests {
-    use crate::protocol::{messages::Payload, room_keys::RoomKey, tickets::Ticket};
+    use crate::{messages::Payload, room_keys::RoomKey, tickets::Ticket};
     use iroh::{EndpointAddr, SecretKey};
     use iroh_gossip::TopicId;
 

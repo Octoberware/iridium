@@ -12,6 +12,7 @@ const HISTORY_NAMESPACE_CONTEXT: &str = "iridium 2026-12 room history namesapce 
 pub struct RoomKey([u8; 32]);
 
 impl RoomKey {
+    #[must_use]
     pub fn generate() -> Self {
         Self(rand::random())
     }
@@ -22,7 +23,8 @@ impl RoomKey {
         XChaCha20Poly1305::new(&self.0.into())
     }
 
-    pub(crate) fn history_namespace_seed(&self, topic: &TopicId) -> [u8; 32] {
+    #[must_use]
+    pub fn history_namespace_seed(&self, topic: &TopicId) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new_derive_key(HISTORY_NAMESPACE_CONTEXT);
         hasher.update(&self.0);
         hasher.update(topic.as_bytes());

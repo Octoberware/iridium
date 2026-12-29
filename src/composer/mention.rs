@@ -8,7 +8,7 @@
 
 use std::ops::Range;
 
-use iroh::EndpointId;
+use iridium_protocol::EndpointId;
 
 /// How many suggestions the autocomplete list shows.
 pub const MAX_SUGGESTIONS: usize = 6;

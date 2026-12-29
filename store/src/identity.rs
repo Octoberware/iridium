@@ -17,6 +17,11 @@ pub enum Location {
     File,
 }
 
+/// The identity saved on this device, or create a new one that is then saved for next time
+///
+/// # Errors
+///
+/// If a saved identity file is unreadable or a new one cannot be written
 pub fn load_or_create(data_dir: &Path, keychain: bool) -> Result<(SecretKey, Location)> {
     let file = data_dir.join(FALLBACK_FILE);
 

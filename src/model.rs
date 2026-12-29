@@ -4,11 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Local};
 use iced::widget;
-use iroh::EndpointId;
+use iridium_protocol::{EndpointId, MessageId, RoomId};
 
-use crate::net::RoomId;
-use crate::protocol::MessageId;
-
+/// Connection status
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Status {
     #[default]
@@ -20,6 +18,7 @@ pub enum Status {
     Failed(String),
 }
 
+/// Message author
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Author {
     Me,
@@ -30,6 +29,7 @@ pub enum Author {
     System,
 }
 
+/// Text line within the current room UI
 #[derive(Debug, Clone)]
 pub struct Line {
     pub id: MessageId,
@@ -44,6 +44,7 @@ pub struct Line {
     pub action: bool,
 }
 
+/// A message "hub" where users connect and share messages with each other
 #[derive(Debug)]
 pub struct Room {
     pub id: RoomId,

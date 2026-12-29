@@ -9,13 +9,11 @@ use iced::widget::{
     tooltip,
 };
 use iced::{Alignment, Element, Fill, Font, Length, Padding, font};
-use iroh::EndpointId;
+use iridium_protocol::{EndpointId, MessageId, RoomId};
 
 use crate::app::{App, Message, PaneState, PromptKind, Suggestion};
 use crate::composer::markdown::{self, Style};
 use crate::model::{Author, Line, Room, short_id};
-use crate::net::RoomId;
-use crate::protocol::MessageId;
 use crate::{appearance::theme, composer::mention};
 
 const SIDEBAR_WIDTH: f32 = 190.0;

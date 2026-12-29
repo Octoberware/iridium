@@ -23,6 +23,7 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    #[must_use]
     pub const fn new(name: String, topic: TopicId, key: RoomKey, peers: Vec<EndpointAddr>) -> Self {
         Self {
             version: TICKET_VERSION,
@@ -40,6 +41,10 @@ impl Ticket {
     /// This is a method rather than a `Display` impl because serializing can
     /// (in theory) fail, and `Display` has no way to report that: an error
     /// there makes `to_string()` panic.
+    ///
+    /// # Errors
+    ///
+    /// If the ticket cannot be serialized
     pub fn to_text(&self) -> Result<String, TicketError> {
         let bytes = postcard::to_stdvec(self).map_err(|e| TicketError(e.to_string()))?;
         let mut text = data_encoding::BASE32_NOPAD.encode(&bytes);

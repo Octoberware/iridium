@@ -1,0 +1,31 @@
+[package]
+name = "iridium-net"
+description = "Iridium's peer-to-peer worker"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+iridium-protocol.workspace = true
+iridium-store.workspace = true
+
+anyhow.workspace = true
+bytes.workspace = true
+data-encoding.workspace = true
+directories = "6"
+futures.workspace = true
+iroh.workspace = true
+iroh-blobs = "0.103"
+iroh-docs = "0.101"
+iroh-gossip.workspace = true
+rand.workspace = true
+tokio = { version = "1.54.2", features = ["full"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

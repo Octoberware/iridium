@@ -3,11 +3,7 @@ use tracing_subscriber::EnvFilter;
 mod app;
 mod appearance;
 mod composer;
-mod identity;
 mod model;
-mod net;
-mod protocol;
-mod store;
 mod ui;
 
 /// The release version derived from the contents of the `VERSION` file

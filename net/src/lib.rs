@@ -1,9 +1,12 @@
 //! The peer-to-peer worker.
 //!
-//! iced runs this as a long-lived `Subscription`. It first hands the UI a
+//! The app runs this as one long-lived stream. It first hands the UI a
 //! `Sender<Command>`, then streams `Event`s back. It owns the iroh endpoint,
-//! the gossip protocol and one task per joined room. Nothing here stores
-//! messages: they exist only in the memory of the peers that received them.
+//! the gossip and history sync protocols and one task per joined room, and
+//! saves what it receives through `iridium-store`.
+//!
+//! Nothing here depends on a UI toolkit: `Command` and `Event` are the whole
+//! interface to the app.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -14,12 +17,16 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use futures::channel::mpsc;
-use futures::{SinkExt, Stream, StreamExt};
-use iced::stream;
+use futures::{SinkExt, Stream, StreamExt, future, stream};
+use iridium_protocol::messages::Incoming;
+use iridium_protocol::{
+    self as protocol, EndpointId, Envelope, MessageId, Payload, RoomId, RoomKey, Ticket,
+};
+use iridium_store::{SavedRoom, Store, identity};
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
+use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use iroh_blobs::{BlobsProtocol, Hash, api::Store as BlobStore};
 use iroh_docs::api::Doc;
 use iroh_docs::engine::LiveEvent;
@@ -30,10 +37,8 @@ use iroh_gossip::api::{ApiError, Event as GossipEvent, GossipReceiver, GossipSen
 use iroh_gossip::{ALPN as GOSSIP_ALPN, Gossip, TopicId};
 use tokio::sync::watch;
 
-use crate::identity;
-use crate::protocol::messages::Incoming;
-use crate::protocol::{self, Envelope, MessageId, Payload, RoomKey, Ticket};
-use crate::store::{ChatMessage, SavedRoom, Store};
+/// Part of this crate's interface, since `Event` carries them
+pub use iridium_store::ChatMessage;
 
 /// Every peer must agree on this: messages larger than a receiver's limit are dropped
 const MAX_MESSAGE_SIZE: usize = 16 * 1024;
@@ -53,8 +58,6 @@ const BYE_GRACE: Duration = Duration::from_millis(500);
 /// History document keys
 const MESSAGE_PREFIX: &str = "msg/";
 const NAME_PREFIX: &str = "name/";
-
-pub type RoomId = TopicId;
 
 /// A UI-to-worker instruction
 #[derive(Debug, Clone)]
@@ -164,20 +167,22 @@ impl Default for NetOptions {
     }
 }
 
+#[must_use]
 pub fn default_data_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("com", "Octoberware", "iridium")
         .map(|dirs| dirs.data_dir().to_path_buf())
 }
 
-/// Entry point used by `Subscription::run`
+/// The worker with its default options, as the app runs it
 pub fn worker() -> impl Stream<Item = Event> {
     worker_with(NetOptions::default())
 }
 
 pub fn worker_with(opts: NetOptions) -> impl Stream<Item = Event> {
-    stream::channel(256, async move |out: mpsc::Sender<Event>| {
-        run(out, opts).await;
-    })
+    // The stream drives the worker itself, so dropping it stops the worker
+    let (out, events) = mpsc::channel(256);
+    let worker = stream::once(run(out, opts)).filter_map(|()| future::ready(None));
+    stream::select(events, worker)
 }
 
 type SharedStore = Arc<Mutex<Option<Store>>>;

@@ -6,13 +6,11 @@ use iced::keyboard::{self, key};
 use iced::widget::pane_grid::{self, Pane};
 use iced::widget::{self, operation, stack};
 use iced::{Element, Subscription, Task, Theme, event, window};
-use iroh::EndpointId;
+use iridium_net::{self as net, ChatMessage};
+use iridium_protocol::{EndpointId, MessageId, RoomId};
 
 use crate::composer::command::{self, Command, Parsed};
 use crate::model::{Author, Line, Room, Status};
-use crate::net::{self, RoomId};
-use crate::protocol::MessageId;
-use crate::store::ChatMessage;
 use crate::{
     appearance::theme,
     composer::{emoji, mention},

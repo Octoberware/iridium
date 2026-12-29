@@ -6,22 +6,37 @@ authors.workspace = true
 license.workspace = true
 edition.workspace = true
 
+[workspace]
+members = ["net", "protocol", "store"]
+
 [workspace.package]
 version = "0.1.0"
 authors = ["Cameron Howell<me@crhowell.com>"]
 license = "GPL-3.0-or-later"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+iridium-net = { path = "./net" }
+iridium-protocol = { path = "./protocol" }
+iridium-store = { path = "./store" }
+
 anyhow = "1.0.105"
-blake3 = "1"
 bytes = "1.12.2"
-chacha20poly1305 = "0.11.0"
-chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 data-encoding = "2.11.1"
-directories = "6"
-emojis = "0.9"
 futures = "0.3.34"
+iroh = "1"
+iroh-gossip = "0.101"
+postcard = { version = "1", features = ["use-std"] }
+rand = "0.10.5"
+tracing = "0.1.44"
+
+[dependencies]
+iridium-net.workspace = true
+iridium-protocol.workspace = true
+
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+emojis = "0.9"
+futures.workspace = true
 iced = { version = "0.14", features = [
     "tokio",
     "advanced",
@@ -30,22 +45,10 @@ iced = { version = "0.14", features = [
     "x11",
     "highlighter",
 ] }
-iroh = "1"
-iroh-blobs = "0.103"
-iroh-docs = "0.101"
-iroh-gossip = "0.101"
-keyring = "4.2"
-n0-future = "0.3.2"
-postcard = { version = "1", features = ["use-std"] }
-rand = "0.10.5"
-rusqlite = { version = "0.44", features = ["bundled"] }
-serde = { version = "1.0.230", features = ["derive"] }
-tokio = { version = "1.54.2", features = ["full"] }
-tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]
-tempfile = "3"
+iroh.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 iced = { version = "0.14", features = ["sysinfo"]}
@@ -79,7 +82,10 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 3
 
-[lints.clippy]
+[lints]
+workspace = true
+
+[workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
 
