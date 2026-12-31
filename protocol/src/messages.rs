@@ -8,6 +8,7 @@ use iroh::{PublicKey, SecretKey, Signature};
 use iroh_gossip::TopicId;
 use serde::{Deserialize, Serialize};
 
+use crate::founder::FounderProof;
 use crate::room_keys::RoomKey;
 
 const NONCE_LEN: usize = 24;
@@ -32,6 +33,28 @@ pub enum Payload {
     Action {
         text: String,
         mentions: Vec<PublicKey>,
+    },
+    /// `/topic`: sets the room's subject line. Empty clears it. "Topic" already
+    /// means something else to gossip
+    Subject { text: String },
+    /// Tells members who founded the room. This and the variants below only
+    /// count if the proof matches the sender
+    Founded { proof: FounderProof },
+    /// Removes a member once; they can come back with an invite
+    Kick {
+        proof: FounderProof,
+        target: PublicKey,
+        reason: String,
+    },
+    /// Removes a member and ignores them until they are unbanned
+    Ban {
+        proof: FounderProof,
+        target: PublicKey,
+        reason: String,
+    },
+    Unban {
+        proof: FounderProof,
+        target: PublicKey,
     },
 }
 
@@ -283,6 +306,44 @@ mod tests {
         assert_eq!(msg.from, me.public());
         assert_eq!(msg.envelope, envelope);
         assert_eq!(msg.envelope.payload, chat);
+    }
+
+    /// postcard numbers variants by position, so moving one would break every
+    /// build and all history that came before
+    #[test]
+    fn payload_numbering_is_stable() {
+        let proof = FounderProof::from_bytes([0; 32]);
+        let target = SecretKey::generate().public();
+        let (text, reason) = (String::new, String::new);
+        let payloads = [
+            Payload::Hello { name: text() },
+            Payload::Chat {
+                text: text(),
+                mentions: vec![],
+            },
+            Payload::Bye,
+            Payload::Action {
+                text: text(),
+                mentions: vec![],
+            },
+            Payload::Subject { text: text() },
+            Payload::Founded { proof },
+            Payload::Kick {
+                proof,
+                target,
+                reason: reason(),
+            },
+            Payload::Ban {
+                proof,
+                target,
+                reason: reason(),
+            },
+            Payload::Unban { proof, target },
+        ];
+        for (number, payload) in (0_u8..).zip(payloads) {
+            let bytes = postcard::to_stdvec(&payload).unwrap();
+            assert_eq!(bytes[0], number, "{payload:?}");
+        }
     }
 
     #[test]

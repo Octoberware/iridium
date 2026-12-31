@@ -56,6 +56,31 @@ pub const COMMANDS: &[Spec] = &[
         help: "Send text hidden until clicked",
     },
     Spec {
+        name: "msg",
+        args: "<name> [message]",
+        help: "Talk to a member privately",
+    },
+    Spec {
+        name: "topic",
+        args: "[text]",
+        help: "Show or set the topic; -delete clears it",
+    },
+    Spec {
+        name: "kick",
+        args: "<name> [reason]",
+        help: "Remove a member (room founder only)",
+    },
+    Spec {
+        name: "ban",
+        args: "[name] [reason]",
+        help: "Keep a member out, or list bans",
+    },
+    Spec {
+        name: "unban",
+        args: "<name>",
+        help: "Let a banned member back in",
+    },
+    Spec {
         name: "invite",
         args: "",
         help: "Copy an invite to this room",
@@ -95,6 +120,18 @@ pub enum Command {
     Say(String),
     Me(String),
     Nick(String),
+    /// The name and the message, still in one piece. Only the app knows the
+    /// members, and names may contain spaces. The same goes for those below.
+    Msg(String),
+    /// Show the topic
+    Topic,
+    /// Empty clears it
+    SetTopic(String),
+    Kick(String),
+    /// List who is banned
+    Bans,
+    Ban(String),
+    Unban(String),
     Invite,
     Clear,
     Create(String),
@@ -147,6 +184,14 @@ pub fn parse(input: &str) -> Parsed {
         "tableflip" => Command::Say(with(TABLEFLIP)),
         "unflip" => Command::Say(with(UNFLIP)),
         "spoiler" => Command::Say(format!("||{args}||")),
+        "msg" => Command::Msg(args.to_owned()),
+        "topic" if args.is_empty() => Command::Topic,
+        "topic" if args == "-delete" => Command::SetTopic(String::new()),
+        "topic" => Command::SetTopic(args.to_owned()),
+        "kick" => Command::Kick(args.to_owned()),
+        "ban" if args.is_empty() => Command::Bans,
+        "ban" => Command::Ban(args.to_owned()),
+        "unban" => Command::Unban(args.to_owned()),
         "invite" => Command::Invite,
         "clear" => Command::Clear,
         "create" => Command::Create(args.to_owned()),
@@ -196,6 +241,21 @@ mod tests {
             parse("//not a command"),
             Parsed::Command(Command::Say("/not a command".into()))
         );
+    }
+
+    #[test]
+    fn topic_and_ban_do_something_else_without_arguments() {
+        let command = |input| match parse(input) {
+            Parsed::Command(command) => command,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(command("/topic"), Command::Topic);
+        assert_eq!(command("/topic -delete"), Command::SetTopic(String::new()));
+        assert_eq!(command("/topic hi all"), Command::SetTopic("hi all".into()));
+        assert_eq!(command("/ban"), Command::Bans);
+        assert_eq!(command("/ban sam rude"), Command::Ban("sam rude".into()));
+        assert!(matches!(parse("/kick"), Parsed::Error(_)));
+        assert!(matches!(parse("/msg"), Parsed::Error(_)));
     }
 
     #[test]

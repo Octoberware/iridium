@@ -8,6 +8,7 @@
 //! Nothing here depends on a UI toolkit: `Command` and `Event` are the whole
 //! interface to the app.
 
+mod direct;
 mod presence;
 mod redial;
 
@@ -20,10 +21,12 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use futures::channel::mpsc;
+use futures::future::OptionFuture;
 use futures::{SinkExt, Stream, StreamExt, future, stream};
 use iridium_protocol::messages::Incoming;
 use iridium_protocol::{
-    self as protocol, EndpointId, Envelope, MessageId, Payload, RoomId, RoomKey, Ticket,
+    self as protocol, EndpointId, Envelope, FounderProof, MessageId, Payload, RoomId, RoomKey,
+    Ticket,
 };
 use iridium_store::{SavedRoom, Store, identity};
 use iroh::address_lookup::memory::MemoryLookup;
@@ -38,14 +41,15 @@ use iroh_docs::store::Query;
 use iroh_docs::{AuthorId, Capability, ContentStatus, Entry, NamespaceSecret};
 use iroh_gossip::api::{ApiError, Event as GossipEvent, GossipReceiver, GossipSender};
 use iroh_gossip::{ALPN as GOSSIP_ALPN, Gossip, TopicId};
-use tokio::sync::watch;
+use tokio::sync::{mpsc as tokio_mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::direct::{Door, Knocker};
 use crate::presence::{Hello, Presence};
 use crate::redial::{Links, Redialer};
 
 /// Part of this crate's interface, since `Event` carries them
-pub use iridium_store::ChatMessage;
+pub use iridium_store::{ChatMessage, Subject};
 
 /// Every peer must agree on this: messages larger than a receiver's limit are dropped
 const MAX_MESSAGE_SIZE: usize = 16 * 1024;
@@ -53,6 +57,14 @@ const MAX_MESSAGE_SIZE: usize = 16 * 1024;
 pub const MAX_TEXT_BYTES: usize = 12 * 1024;
 /// At most this many @-mentions per message (32 bytes each on the wire)
 pub const MAX_MENTIONS: usize = 32;
+/// Characters in a subject line, about what IRC networks allow
+pub const MAX_SUBJECT_CHARS: usize = 300;
+/// Characters in the reason for a kick or ban
+const MAX_REASON_CHARS: usize = 200;
+/// How far members' clocks may be apart. Kicks older than this are ignored, so
+/// nobody can replay one later, and so are subjects from further in the future,
+/// which nobody could replace.
+const CLOCK_TOLERANCE: Duration = Duration::from_mins(5);
 /// How many other members to list in an invite, besides ourselves
 const MAX_FORWARDED_PEERS: usize = 4;
 /// How many recently seen members to dial when rejoining a saved room
@@ -65,16 +77,26 @@ const BYE_GRACE: Duration = Duration::from_millis(500);
 /// History document keys
 const MESSAGE_PREFIX: &str = "msg/";
 const NAME_PREFIX: &str = "name/";
+/// Facts about the room itself
+const ROOM_PREFIX: &str = "room/";
+const SUBJECT_KEY: &str = "room/subject";
+const FOUNDER_KEY: &str = "room/founder";
 
 /// A UI-to-worker instruction
 #[derive(Debug, Clone)]
 pub enum Command {
     /// Bind the endpoint
-    Start { nickname: String },
+    Start {
+        nickname: String,
+    },
     /// Instantiate a messaging room
-    CreateRoom { name: String },
+    CreateRoom {
+        name: String,
+    },
     /// Join an already existing room
-    JoinRoom { ticket: String },
+    JoinRoom {
+        ticket: String,
+    },
     Send {
         room: RoomId,
         id: MessageId,
@@ -86,11 +108,45 @@ pub enum Command {
     /// Change the user's display name and re-announce it in every room
     SetNickname(String),
     /// Produce a fresh invite ticket for a room
-    Invite { room: RoomId },
+    Invite {
+        room: RoomId,
+    },
     /// Delete a room's saved messages on current device
-    Clear { room: RoomId },
+    Clear {
+        room: RoomId,
+    },
     /// Leave the current room
-    Leave { room: RoomId },
+    Leave {
+        room: RoomId,
+    },
+    /// Open a private conversation, and say something if there is a `text`
+    Direct {
+        peer: EndpointId,
+        name: String,
+        text: Option<String>,
+    },
+    /// Change the subject line. Empty clears it
+    SetSubject {
+        room: RoomId,
+        text: String,
+    },
+    /// Remove a member, who can come back with an invite. Like the two below,
+    /// only for the room's founder
+    Kick {
+        room: RoomId,
+        id: EndpointId,
+        reason: String,
+    },
+    /// Remove a member and ignore them from now on
+    Ban {
+        room: RoomId,
+        id: EndpointId,
+        reason: String,
+    },
+    Unban {
+        room: RoomId,
+        id: EndpointId,
+    },
 }
 
 /// A worker-to-UI instruction
@@ -108,7 +164,11 @@ pub enum Event {
     RoomOpened {
         room: RoomId,
         name: String,
-        restored: bool,
+        /// The other person, if this is a private conversation
+        direct: Option<EndpointId>,
+        /// The user asked for it just now, rather than it being restored on
+        /// start or opened because someone wrote to them
+        requested: bool,
     },
     History {
         room: RoomId,
@@ -154,6 +214,43 @@ pub enum Event {
     NeighborDown {
         room: RoomId,
         id: EndpointId,
+    },
+    Subject {
+        room: RoomId,
+        subject: Subject,
+        /// It was changed just now, rather than while we were away
+        recent: bool,
+    },
+    /// We learned who founded the room
+    Founder {
+        room: RoomId,
+        id: EndpointId,
+    },
+    Kicked {
+        room: RoomId,
+        id: EndpointId,
+        by: EndpointId,
+        reason: String,
+    },
+    Banned {
+        room: RoomId,
+        id: EndpointId,
+        by: EndpointId,
+        reason: String,
+        recent: bool,
+    },
+    Unbanned {
+        room: RoomId,
+        id: EndpointId,
+        by: EndpointId,
+        recent: bool,
+    },
+    /// We were kicked or banned. `RoomClosed` follows
+    Removed {
+        room: RoomId,
+        by: EndpointId,
+        reason: String,
+        banned: bool,
     },
     /// Room was closed
     RoomClosed(RoomId),
@@ -233,6 +330,15 @@ pub fn worker_with(opts: NetOptions) -> impl Stream<Item = Event> {
     stream::select(events, worker)
 }
 
+/// Something that happened outside the command loop and needs the node
+#[derive(Debug)]
+enum Notice {
+    /// We were kicked or banned from a room
+    Removed(RoomId),
+    /// Someone wrote to us privately
+    Knock(EndpointId),
+}
+
 type SharedStore = Arc<Mutex<Option<Store>>>;
 
 fn with_store<T>(store: &SharedStore, f: impl FnOnce(&Store) -> Result<T>) -> Option<T> {
@@ -294,8 +400,21 @@ async fn run(mut out: mpsc::Sender<Event>, opts: NetOptions) {
     }
 
     let mut node: Option<Node> = None;
+    let (notice_tx, mut notices) = tokio_mpsc::channel(64);
 
-    while let Some(cmd) = cmd_rx.next().await {
+    loop {
+        let cmd = tokio::select! {
+            cmd = cmd_rx.next() => match cmd {
+                Some(cmd) => cmd,
+                None => break,
+            },
+            Some(notice) = notices.recv() => {
+                if let Some(n) = node.as_mut() {
+                    n.on_notice(notice).await;
+                }
+                continue;
+            }
+        };
         match (node.as_mut(), cmd) {
             (None, Command::Start { nickname }) => {
                 let started = Node::start(
@@ -304,6 +423,7 @@ async fn run(mut out: mpsc::Sender<Event>, opts: NetOptions) {
                     data_dir.as_deref(),
                     store.clone(),
                     out.clone(),
+                    notice_tx.clone(),
                 )
                 .await;
                 match started {
@@ -353,10 +473,13 @@ struct Node {
     /// Shared with every room task, so a /nick change reaches them all.
     nickname: watch::Sender<String>,
     rooms: HashMap<RoomId, RoomState>,
+    /// Rooms whose history is still being deleted after leaving them
+    leaving: HashMap<RoomId, tokio::task::JoinHandle<()>>,
     links: Links,
     timing: Timing,
     store: SharedStore,
     out: mpsc::Sender<Event>,
+    notices: tokio_mpsc::Sender<Notice>,
 }
 
 struct RoomState {
@@ -366,6 +489,12 @@ struct RoomState {
     doc: Doc,
     /// Peers from the ticket we joined with; passed on in our own invites.
     bootstrap: Vec<EndpointAddr>,
+    /// The other person, if this is a private conversation
+    direct: Option<EndpointId>,
+    /// Hands the room's task what we did ourselves, since gossip doesn't
+    own: tokio_mpsc::Sender<Incoming>,
+    /// Only used in private conversations; see `Knocker`
+    undelivered: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -384,6 +513,7 @@ impl Node {
         data_dir: Option<&Path>,
         store: SharedStore,
         out: mpsc::Sender<Event>,
+        notices: tokio_mpsc::Sender<Notice>,
     ) -> Result<Self> {
         with_store(&store, |s| s.set_nickname(&nickname));
 
@@ -458,6 +588,7 @@ impl Node {
             .accept(GOSSIP_ALPN, gossip.clone())
             .accept(iroh_blobs::ALPN, BlobsProtocol::new(&blobs, None))
             .accept(iroh_docs::ALPN, docs.clone())
+            .accept(direct::ALPN, Door(notices.clone()))
             .spawn();
 
         tracing::info!(id = %endpoint.id(), "endpoint started");
@@ -471,10 +602,12 @@ impl Node {
             lookup,
             nickname: watch::Sender::new(nickname),
             rooms: HashMap::new(),
+            leaving: HashMap::new(),
             links: Links::default(),
             timing: opts.timing,
             store,
             out,
+            notices,
         })
     }
 
@@ -482,7 +615,7 @@ impl Node {
         let saved = with_store(&self.store, Store::rooms).unwrap_or_default();
         for room in saved {
             let name = room.name.clone();
-            if let Err(e) = self.open_room(room, true).await {
+            if let Err(e) = self.open_room(room, false).await {
                 let error = format!("Could not rejoin \"{name}\": {e:#}");
                 emit(&mut self.out, Event::Error(error)).await;
             }
@@ -493,13 +626,18 @@ impl Node {
         match cmd {
             Command::Start { .. } => {}
             Command::CreateRoom { name } => {
+                let proof = FounderProof::generate();
+                let topic = proof.room_id(&self.endpoint.id());
                 let room = SavedRoom {
-                    topic: TopicId::from_bytes(rand::random()),
+                    topic,
                     name,
                     key: RoomKey::generate(),
                     peers: vec![],
+                    direct: None,
                 };
-                self.open_room(room, false).await?;
+                self.open_room(room, true).await?;
+                self.post(topic, Payload::Founded { proof }, Some(FOUNDER_KEY), 0)
+                    .await?;
             }
             Command::JoinRoom { ticket } => {
                 let ticket: Ticket = ticket.parse()?;
@@ -508,8 +646,9 @@ impl Node {
                     name: ticket.name,
                     key: ticket.key,
                     peers: ticket.peers,
+                    direct: None,
                 };
-                self.open_room(room, false).await?;
+                self.open_room(room, true).await?;
             }
             Command::Send {
                 room,
@@ -517,33 +656,16 @@ impl Node {
                 text,
                 mentions,
                 action,
-            } => self.send(room, id, text, mentions, action).await?,
-            Command::SetNickname(name) => {
-                with_store(&self.store, |s| s.set_nickname(&name));
-                self.nickname.send_replace(name.clone());
-                let me = self.endpoint.id();
-                for (room, state) in &self.rooms {
-                    let hello = protocol::messages::encode(
-                        self.endpoint.secret_key(),
-                        &state.key,
-                        room,
-                        &Envelope::fresh(Payload::Hello { name: name.clone() }),
-                    )?;
-                    state
-                        .sender
-                        .broadcast(hello.clone())
-                        .await
-                        .context("broadcast")?;
-                    state
-                        .doc
-                        .set_bytes(self.author, name_key(&me), hello)
-                        .await
-                        .context("saving name to room history")?;
-                }
+            } => {
+                self.send(room, id, text, mentions, action).await?;
             }
+            Command::SetNickname(name) => self.set_nickname(name).await?,
             Command::Invite { room } => {
                 let peers = self.invite_peers(room).await?;
                 let state = self.room(&room)?;
+                if state.direct.is_some() {
+                    bail!("Nobody else can join a private conversation");
+                }
                 let ticket = Ticket::new(state.name.clone(), room, state.key.clone(), peers);
                 let event = Event::Invite {
                     room,
@@ -555,8 +677,186 @@ impl Node {
                 with_store(&self.store, |s| s.clear_messages(&room, SystemTime::now()));
             }
             Command::Leave { room } => self.leave(room).await,
+            Command::Direct { peer, name, text } => {
+                let room = self.open_direct(peer, name, true).await?;
+                if let Some(text) = text {
+                    let id = MessageId::random();
+                    let message = self.send(room, id, text, vec![], false).await?;
+                    emit(&mut self.out, Event::Message { room, message }).await;
+                }
+            }
+            Command::SetSubject { room, text } => self.set_subject(room, &text).await?,
+            Command::Kick { room, id, reason } => self.kick(room, id, &reason).await?,
+            Command::Ban { room, id, reason } => self.ban(room, id, &reason).await?,
+            Command::Unban { room, id } => self.unban(room, id).await?,
         }
         Ok(())
+    }
+
+    async fn set_nickname(&self, name: String) -> Result<()> {
+        with_store(&self.store, |s| s.set_nickname(&name));
+        self.nickname.send_replace(name.clone());
+        let me = self.endpoint.id();
+        for (room, state) in &self.rooms {
+            let hello = protocol::messages::encode(
+                self.endpoint.secret_key(),
+                &state.key,
+                room,
+                &Envelope::fresh(Payload::Hello { name: name.clone() }),
+            )?;
+            state
+                .sender
+                .broadcast(hello.clone())
+                .await
+                .context("broadcast")?;
+            state
+                .doc
+                .set_bytes(self.author, name_key(&me), hello)
+                .await
+                .context("saving name to room history")?;
+        }
+        Ok(())
+    }
+
+    async fn on_notice(&mut self, notice: Notice) {
+        match notice {
+            Notice::Removed(room) => self.leave(room).await,
+            Notice::Knock(id) => {
+                // Strangers can't start a conversation.
+                let Some(name) = with_store(&self.store, |s| s.acquaintance(&id)).flatten() else {
+                    tracing::debug!(from = %id.fmt_short(), "ignoring a stranger's knock");
+                    return;
+                };
+                if let Err(e) = self.open_direct(id, name, false).await {
+                    tracing::warn!("could not open a private conversation: {e:#}");
+                }
+            }
+        }
+    }
+
+    /// Open our conversation with `peer`, unless it is open already
+    async fn open_direct(
+        &mut self,
+        peer: EndpointId,
+        name: String,
+        requested: bool,
+    ) -> Result<RoomId> {
+        let (topic, key) = protocol::direct::conversation(self.endpoint.secret_key(), &peer)
+            .context("You can't message yourself")?;
+        if !self.rooms.contains_key(&topic) {
+            let room = SavedRoom {
+                topic,
+                name,
+                key,
+                peers: vec![self.addr_of(peer).await],
+                direct: Some(peer),
+            };
+            self.open_room(room, requested).await?;
+        }
+        Ok(topic)
+    }
+
+    /// Tell the room something, and act on it ourselves the way every other
+    /// member does. `record` is the history key to keep it under. It gets a
+    /// send time later than `after_ms`, so that it wins from what it replaces
+    /// even if our clock runs behind.
+    async fn post(
+        &self,
+        room: RoomId,
+        payload: Payload,
+        record: Option<&str>,
+        after_ms: u64,
+    ) -> Result<()> {
+        let state = self.room(&room)?;
+        let mut envelope = Envelope::fresh(payload);
+        envelope.sent_at_ms = envelope.sent_at_ms.max(after_ms.saturating_add(1));
+        let wire =
+            protocol::messages::encode(self.endpoint.secret_key(), &state.key, &room, &envelope)?;
+        let from = self.endpoint.id();
+        let _ = state.own.send(Incoming { from, envelope }).await;
+        state
+            .sender
+            .broadcast(wire.clone())
+            .await
+            .context("broadcast")?;
+        if let Some(key) = record {
+            state
+                .doc
+                .set_bytes(self.author, key.to_owned(), wire)
+                .await
+                .context("saving to room history")?;
+        }
+        Ok(())
+    }
+
+    async fn set_subject(&self, room: RoomId, text: &str) -> Result<()> {
+        if self.room(&room)?.direct.is_some() {
+            bail!("Private conversations have no topic");
+        }
+        let text = clean_line(text, MAX_SUBJECT_CHARS);
+        let current = with_store(&self.store, |s| s.subject(&room)).flatten();
+        let after = current.map_or(0, |s| s.set_at_ms);
+        self.post(room, Payload::Subject { text }, Some(SUBJECT_KEY), after)
+            .await
+    }
+
+    async fn kick(&self, room: RoomId, target: EndpointId, reason: &str) -> Result<()> {
+        let kick = Payload::Kick {
+            proof: self.authority_over(&room, &target)?,
+            target,
+            reason: clean_line(reason, MAX_REASON_CHARS),
+        };
+        // Not kept in history: it is about this moment only.
+        self.post(room, kick, None, 0).await
+    }
+
+    async fn ban(&self, room: RoomId, target: EndpointId, reason: &str) -> Result<()> {
+        let ban = Payload::Ban {
+            proof: self.authority_over(&room, &target)?,
+            target,
+            reason: clean_line(reason, MAX_REASON_CHARS),
+        };
+        self.post_ruling(room, &target, ban).await
+    }
+
+    async fn unban(&self, room: RoomId, target: EndpointId) -> Result<()> {
+        let proof = self.authority_over(&room, &target)?;
+        self.post_ruling(room, &target, Payload::Unban { proof, target })
+            .await
+    }
+
+    /// Publish a ban or unban, replacing the last ruling about this member
+    async fn post_ruling(&self, room: RoomId, id: &EndpointId, ruling: Payload) -> Result<()> {
+        let after = with_store(&self.store, |s| s.ruled_at_ms(&room, id)).flatten();
+        self.post(room, ruling, Some(&ban_key(id)), after.unwrap_or(0))
+            .await
+    }
+
+    /// Proof that we may kick or ban `target`, or why we can't
+    fn authority_over(&self, room: &RoomId, target: &EndpointId) -> Result<FounderProof> {
+        self.room(room)?;
+        let me = self.endpoint.id();
+        match with_store(&self.store, |s| s.founder(room)).flatten() {
+            Some((founder, _)) if founder != me => {
+                bail!("Only the room's founder can kick or ban")
+            }
+            Some(_) if *target == me => bail!("You can't kick or ban yourself"),
+            Some((_, proof)) => Ok(proof),
+            None => bail!(
+                "Nobody can kick or ban here: this room has no known founder. \
+                 Rooms made by older versions never do."
+            ),
+        }
+    }
+
+    /// Someone's id with the addresses we know from being connected to them
+    async fn addr_of(&self, id: EndpointId) -> EndpointAddr {
+        let addrs = self.endpoint.remote_info(id).await.map(|info| {
+            info.into_addrs()
+                .map(|a| a.addr().clone())
+                .collect::<Vec<_>>()
+        });
+        EndpointAddr::from_parts(id, addrs.unwrap_or_default())
     }
 
     /// Who an invite should tell the new member to contact: us, then the
@@ -564,22 +864,19 @@ impl Node {
     async fn invite_peers(&self, room: RoomId) -> Result<Vec<EndpointAddr>> {
         let state = self.room(&room)?;
         let me = self.endpoint.id();
-        let connected = self.links.in_room(room);
+        let banned = with_store(&self.store, |s| s.bans(&room)).unwrap_or_default();
+        let mut connected = self.links.in_room(room);
+        connected.retain(|id| !banned.contains(id));
 
         let mut others = Vec::new();
         for id in connected.iter().take(MAX_FORWARDED_PEERS) {
-            let addrs = self.endpoint.remote_info(*id).await.map(|info| {
-                info.into_addrs()
-                    .map(|a| a.addr().clone())
-                    .collect::<Vec<_>>()
-            });
-            others.push(EndpointAddr::from_parts(*id, addrs.unwrap_or_default()));
+            others.push(self.addr_of(*id).await);
         }
         others.extend(
             state
                 .bootstrap
                 .iter()
-                .filter(|p| p.id != me && !connected.contains(&p.id))
+                .filter(|p| p.id != me && !connected.contains(&p.id) && !banned.contains(&p.id))
                 .cloned(),
         );
 
@@ -600,7 +897,7 @@ impl Node {
         text: String,
         mut mentions: Vec<EndpointId>,
         action: bool,
-    ) -> Result<()> {
+    ) -> Result<ChatMessage> {
         if text.len() > MAX_TEXT_BYTES {
             bail!(
                 "Message too long ({} bytes, max {MAX_TEXT_BYTES})",
@@ -646,7 +943,11 @@ impl Node {
             .set_bytes(self.author, message_key(&envelope), wire)
             .await
             .context("saving to room history")?;
-        Ok(())
+        if state.direct.is_some() && self.links.in_room(room).is_empty() {
+            with_store(&self.store, |s| s.set_undelivered(&room, true));
+            state.undelivered.send_replace(true);
+        }
+        Ok(message)
     }
 
     async fn leave(&mut self, room: RoomId) {
@@ -662,7 +963,8 @@ impl Node {
                 &Envelope::fresh(Payload::Bye),
             );
             let docs = self.docs.clone();
-            tokio::spawn(async move {
+            self.leaving.retain(|_, task| !task.is_finished());
+            let cleanup = tokio::spawn(async move {
                 if let Ok(bye) = bye {
                     let _ = state.sender.broadcast(bye).await;
                 }
@@ -674,6 +976,7 @@ impl Node {
                     tracing::warn!("could not delete room history: {e:#}");
                 }
             });
+            self.leaving.insert(room, cleanup);
         }
         emit(&mut self.out, Event::RoomClosed(room)).await;
     }
@@ -682,15 +985,20 @@ impl Node {
         self.rooms.get(room).context("Not in that room")
     }
 
-    async fn open_room(&mut self, room: SavedRoom, restored: bool) -> Result<()> {
+    async fn open_room(&mut self, room: SavedRoom, requested: bool) -> Result<()> {
         let SavedRoom {
             topic,
             name,
             key,
             peers,
+            direct,
         } = room;
         if self.rooms.contains_key(&topic) {
             bail!("You are already in \"{name}\"");
+        }
+        // Otherwise that would delete the history we are about to fetch again.
+        if let Some(cleanup) = self.leaving.remove(&topic) {
+            let _ = cleanup.await;
         }
 
         let me = self.endpoint.id();
@@ -719,18 +1027,16 @@ impl Node {
                 name: name.clone(),
                 key: key.clone(),
                 peers: peers.clone(),
+                direct,
             })
         });
-        emit(
-            &mut self.out,
-            Event::RoomOpened {
-                room: topic,
-                name: name.clone(),
-                restored,
-            },
-        )
-        .await;
-        self.emit_history(topic).await;
+        let opened = Event::RoomOpened {
+            room: topic,
+            name: name.clone(),
+            direct,
+            requested,
+        };
+        self.emit_opened(topic, opened).await;
 
         let (connected, is_connected) = watch::channel(false);
         let redialer = Redialer {
@@ -742,12 +1048,15 @@ impl Node {
             store: self.store.clone(),
             links: self.links.clone(),
             invited_by: peers.iter().map(|p| p.id).collect(),
-            connected: is_connected,
+            connected: is_connected.clone(),
             timing: self.timing,
             dialed: HashMap::new(),
         };
+        let (undelivered, knocker) = self.knocker(topic, direct, is_connected);
+        let (own, own_messages) = tokio_mpsc::channel(16);
         let ctx = RoomCtx {
             topic,
+            direct,
             key: key.clone(),
             secret: self.endpoint.secret_key().clone(),
             me,
@@ -763,14 +1072,10 @@ impl Node {
             timing: self.timing,
             store: self.store.clone(),
             out: self.out.clone(),
+            notices: self.notices.clone(),
         };
-        // One task for both, so stopping it stops everything the room does
-        let task = tokio::spawn(async move {
-            tokio::select! {
-                () = room_loop(ctx, receiver, doc_events) => {}
-                () = redialer.run() => {}
-            }
-        });
+        let events = room_loop(ctx, receiver, doc_events, own_messages);
+        let task = tokio::spawn(run_room(events, redialer, knocker));
 
         self.rooms.insert(
             topic,
@@ -780,10 +1085,35 @@ impl Node {
                 sender,
                 doc,
                 bootstrap: peers,
+                direct,
+                own,
+                undelivered,
                 task,
             },
         );
         Ok(())
+    }
+
+    /// Set up knocking for a private conversation. The sender says whether
+    /// there is anything to knock for.
+    fn knocker(
+        &self,
+        room: RoomId,
+        direct: Option<EndpointId>,
+        connected: watch::Receiver<bool>,
+    ) -> (watch::Sender<bool>, Option<Knocker>) {
+        let waiting = with_store(&self.store, |s| s.undelivered(&room)).unwrap_or(false);
+        let undelivered = watch::Sender::new(waiting);
+        let knocker = direct.map(|peer| Knocker {
+            room,
+            peer,
+            endpoint: self.endpoint.clone(),
+            store: self.store.clone(),
+            undelivered: undelivered.clone(),
+            connected,
+            timing: self.timing,
+        });
+        (undelivered, knocker)
     }
 
     /// Who to dial when opening a room: the peers it was saved with, then the
@@ -800,7 +1130,13 @@ impl Node {
         contacts
     }
 
-    /// Show what was saved on this device before anything arrives
+    /// Show the room, with what was saved on this device before anything arrives
+    async fn emit_opened(&mut self, room: RoomId, opened: Event) {
+        emit(&mut self.out, opened).await;
+        self.emit_history(room).await;
+        self.emit_room_facts(room).await;
+    }
+
     async fn emit_history(&mut self, room: RoomId) {
         let messages = with_store(&self.store, |s| s.recent_messages(&room, HISTORY_LIMIT))
             .unwrap_or_default();
@@ -812,6 +1148,32 @@ impl Node {
                 names,
             };
             emit(&mut self.out, history).await;
+        }
+    }
+
+    /// The subject line, founder and bans we know of
+    async fn emit_room_facts(&mut self, room: RoomId) {
+        if let Some(subject) = with_store(&self.store, |s| s.subject(&room)).flatten() {
+            let event = Event::Subject {
+                room,
+                subject,
+                recent: false,
+            };
+            emit(&mut self.out, event).await;
+        }
+        let Some((founder, _)) = with_store(&self.store, |s| s.founder(&room)).flatten() else {
+            return; // and without a founder, nobody can have been banned
+        };
+        emit(&mut self.out, Event::Founder { room, id: founder }).await;
+        for id in with_store(&self.store, |s| s.bans(&room)).unwrap_or_default() {
+            let event = Event::Banned {
+                room,
+                id,
+                by: founder,
+                reason: String::new(),
+                recent: false,
+            };
+            emit(&mut self.out, event).await;
         }
     }
 
@@ -860,8 +1222,18 @@ fn name_key(id: &EndpointId) -> String {
     )
 }
 
+/// History key for the latest ruling about a member
+fn ban_key(id: &EndpointId) -> String {
+    format!(
+        "{ROOM_PREFIX}ban/{}",
+        data_encoding::HEXLOWER.encode(id.as_bytes())
+    )
+}
+
 struct RoomCtx {
     topic: TopicId,
+    /// The other person, if this is a private conversation
+    direct: Option<EndpointId>,
     key: RoomKey,
     secret: SecretKey,
     me: EndpointId,
@@ -878,6 +1250,7 @@ struct RoomCtx {
     timing: Timing,
     store: SharedStore,
     out: mpsc::Sender<Event>,
+    notices: tokio_mpsc::Sender<Notice>,
 }
 
 impl RoomCtx {
@@ -931,7 +1304,7 @@ impl RoomCtx {
             .collect()
     }
 
-    async fn on_gossip(&mut self, event: Result<GossipEvent, ApiError>) -> Option<Event> {
+    async fn on_gossip(&mut self, event: Result<GossipEvent, ApiError>) -> Vec<Event> {
         let room = self.topic;
         match event {
             Ok(GossipEvent::NeighborUp(id)) => {
@@ -947,28 +1320,28 @@ impl RoomCtx {
                 if let Err(e) = self.doc.start_sync(vec![EndpointAddr::new(id)]).await {
                     tracing::warn!("could not sync history with {}: {e:#}", id.fmt_short());
                 }
-                Some(Event::NeighborUp { room, id })
+                vec![Event::NeighborUp { room, id }]
             }
             Ok(GossipEvent::NeighborDown(id)) => {
                 self.links.down(room, id);
                 self.connected
                     .send_replace(!self.links.in_room(room).is_empty());
-                Some(Event::NeighborDown { room, id })
+                vec![Event::NeighborDown { room, id }]
             }
             Ok(GossipEvent::Received(msg)) => {
                 match protocol::messages::decode(&self.key, &room, &msg.content) {
                     Ok(incoming) => self.ingest(incoming, true),
                     Err(e) => {
                         tracing::warn!(from = %msg.delivered_from.fmt_short(), "dropping message: {e}");
-                        None
+                        Vec::new()
                     }
                 }
             }
             Ok(GossipEvent::Lagged) => {
                 tracing::warn!("gossip receiver lagged; some events were missed");
-                None
+                Vec::new()
             }
-            Err(e) => Some(Event::Error(format!("Room connection failed: {e}"))),
+            Err(e) => vec![Event::Error(format!("Room connection failed: {e}"))],
         }
     }
 
@@ -980,7 +1353,7 @@ impl RoomCtx {
                 ..
             }) => {
                 if content_status == ContentStatus::Complete {
-                    return self.import(&entry).await.into_iter().collect();
+                    return self.import(&entry).await;
                 }
                 if is_importable(&entry) {
                     // Arrives later as ContentReady.
@@ -990,7 +1363,7 @@ impl RoomCtx {
             }
             Ok(LiveEvent::ContentReady { hash }) => {
                 if self.pending.remove(&hash) {
-                    self.import_content(hash).await.into_iter().collect()
+                    self.import_content(hash).await
                 } else {
                     Vec::new()
                 }
@@ -1025,26 +1398,26 @@ impl RoomCtx {
         events
     }
 
-    async fn import(&mut self, entry: &Entry) -> Option<Event> {
+    async fn import(&mut self, entry: &Entry) -> Vec<Event> {
         if !is_importable(entry) {
-            return None;
+            return Vec::new();
         }
         self.import_content(entry.content_hash()).await
     }
 
-    async fn import_content(&mut self, hash: Hash) -> Option<Event> {
+    async fn import_content(&mut self, hash: Hash) -> Vec<Event> {
         let bytes = match self.blobs.get_bytes(hash).await {
             Ok(bytes) => bytes,
             Err(e) => {
                 tracing::debug!("history content {hash} not available yet: {e:#}");
-                return None;
+                return Vec::new();
             }
         };
         match protocol::messages::decode(&self.key, &self.topic, &bytes) {
             Ok(incoming) => self.ingest(incoming, false),
             Err(e) => {
                 tracing::warn!("dropping history entry: {e}");
-                None
+                Vec::new()
             }
         }
     }
@@ -1065,34 +1438,92 @@ impl RoomCtx {
         Some(Event::Member { room, id, name })
     }
 
-    fn ingest(&mut self, incoming: Incoming, live: bool) -> Option<Event> {
+    /// Whether to listen to this member at all
+    fn is_welcome(&self, id: &EndpointId) -> bool {
+        if *id == self.me {
+            return true;
+        }
+        if let Some(peer) = self.direct {
+            return *id == peer;
+        }
+        !with_store(&self.store, |s| s.is_banned(&self.topic, id)).unwrap_or(false)
+    }
+
+    fn ingest(&mut self, incoming: Incoming, live: bool) -> Vec<Event> {
         let room = self.topic;
         let Incoming { from, envelope } = incoming;
-        let sent_at = envelope.sent_at();
+        if !self.is_welcome(&from) {
+            tracing::debug!(from = %from.fmt_short(), "ignoring a banned member");
+            return Vec::new();
+        }
+        let (sent_at, sent_at_ms) = (envelope.sent_at(), envelope.sent_at_ms);
         let (text, mentions, action) = match envelope.payload {
             Payload::Hello { name } => {
                 let name = sanitize_name(&name);
-                return if live {
-                    self.on_hello(from, name, envelope.sent_at_ms)
-                } else {
-                    with_store(&self.store, |s| s.set_name(&room, &from, &name));
-                    Some(Event::Name {
-                        room,
-                        id: from,
-                        name,
-                    })
-                };
+                if live {
+                    return self.on_hello(from, name, sent_at_ms).into_iter().collect();
+                }
+                with_store(&self.store, |s| s.set_name(&room, &from, &name));
+                return vec![Event::Name {
+                    room,
+                    id: from,
+                    name,
+                }];
             }
             // A goodbye only means something while it's happening.
             Payload::Bye => {
-                let left = live
-                    && self
-                        .presence
-                        .goodbye(from, envelope.sent_at_ms, Instant::now());
-                return left.then_some(Event::MemberLeft { room, id: from });
+                let left = live && self.presence.goodbye(from, sent_at_ms, Instant::now());
+                return left
+                    .then_some(Event::MemberLeft { room, id: from })
+                    .into_iter()
+                    .collect();
             }
             Payload::Chat { text, mentions } => (text, mentions, false),
             Payload::Action { text, mentions } => (text, mentions, true),
+            Payload::Subject { text } => {
+                return self
+                    .on_subject(from, &text, sent_at_ms)
+                    .into_iter()
+                    .collect();
+            }
+            Payload::Founded { proof } => return self.check_founder(from, &proof).1,
+            Payload::Kick {
+                proof,
+                target,
+                reason,
+            } => {
+                let (genuine, mut events) = self.check_founder(from, &proof);
+                if genuine && live {
+                    events.extend(self.on_kick(from, target, &reason, sent_at_ms));
+                }
+                return events;
+            }
+            Payload::Ban {
+                proof,
+                target,
+                reason,
+            } => {
+                let (genuine, mut events) = self.check_founder(from, &proof);
+                if genuine {
+                    events.extend(self.on_ban(from, target, &reason, sent_at_ms));
+                }
+                return events;
+            }
+            Payload::Unban { proof, target } => {
+                let (genuine, mut events) = self.check_founder(from, &proof);
+                if genuine
+                    && with_store(&self.store, |s| s.rule(&room, &target, false, sent_at_ms))
+                        .unwrap_or(false)
+                {
+                    events.push(Event::Unbanned {
+                        room,
+                        id: target,
+                        by: from,
+                        recent: is_recent(sent_at_ms),
+                    });
+                }
+                return events;
+            }
         };
         if live {
             self.presence.heard_from(&from, Instant::now());
@@ -1101,7 +1532,128 @@ impl RoomCtx {
         // If the database is unavailable, still show it.
         let new = with_store(&self.store, |s| s.insert_message(&room, &message)).unwrap_or(true);
         new.then_some(Event::Message { room, message })
+            .into_iter()
+            .collect()
     }
+
+    fn on_subject(&self, by: EndpointId, text: &str, set_at_ms: u64) -> Option<Event> {
+        let latest = protocol::messages::now_ms().saturating_add(tolerance_ms());
+        if set_at_ms > latest {
+            tracing::warn!(by = %by.fmt_short(), "ignoring a topic set in the future; check the clocks");
+            return None;
+        }
+        let room = self.topic;
+        let subject = Subject {
+            text: clean_line(text, MAX_SUBJECT_CHARS),
+            by,
+            set_at_ms,
+        };
+        with_store(&self.store, |s| s.set_subject(&room, &subject))
+            .unwrap_or(false)
+            .then_some(Event::Subject {
+                room,
+                subject,
+                recent: is_recent(set_at_ms),
+            })
+    }
+
+    /// Whether `id` founded this room, with an event if we just found out
+    fn check_founder(&self, id: EndpointId, proof: &FounderProof) -> (bool, Vec<Event>) {
+        let room = self.topic;
+        if !proof.proves(&id, &room) {
+            tracing::warn!(from = %id.fmt_short(), "ignoring a false claim to be the founder");
+            return (false, Vec::new());
+        }
+        let news = with_store(&self.store, |s| s.set_founder(&room, &id, proof)).unwrap_or(false);
+        let events = news.then_some(Event::Founder { room, id });
+        (true, events.into_iter().collect())
+    }
+
+    fn on_kick(
+        &mut self,
+        by: EndpointId,
+        id: EndpointId,
+        reason: &str,
+        sent_at_ms: u64,
+    ) -> Option<Event> {
+        if !is_recent(sent_at_ms) {
+            tracing::warn!("ignoring an old kick; check the clocks");
+            return None;
+        }
+        let room = self.topic;
+        let reason = clean_line(reason, MAX_REASON_CHARS);
+        if id == self.me {
+            return Some(Event::Removed {
+                room,
+                by,
+                reason,
+                banned: false,
+            });
+        }
+        self.presence.remove(&id).then_some(Event::Kicked {
+            room,
+            id,
+            by,
+            reason,
+        })
+    }
+
+    fn on_ban(
+        &mut self,
+        by: EndpointId,
+        id: EndpointId,
+        reason: &str,
+        ruled_at_ms: u64,
+    ) -> Option<Event> {
+        let room = self.topic;
+        let new =
+            with_store(&self.store, |s| s.rule(&room, &id, true, ruled_at_ms)).unwrap_or(false);
+        let reason = clean_line(reason, MAX_REASON_CHARS);
+        if id == self.me {
+            // Also when it isn't new: we may have quit before we could leave.
+            let banned = with_store(&self.store, |s| s.is_banned(&room, &id)).unwrap_or(false);
+            return banned.then_some(Event::Removed {
+                room,
+                by,
+                reason,
+                banned,
+            });
+        }
+        if new {
+            self.presence.remove(&id);
+        }
+        new.then_some(Event::Banned {
+            room,
+            id,
+            by,
+            reason,
+            recent: is_recent(ruled_at_ms),
+        })
+    }
+
+    /// Pass events on to the app. Returns `false` when the room is over for us.
+    async fn forward(&mut self, events: Vec<Event>) -> bool {
+        for event in events {
+            let removed = matches!(event, Event::Removed { .. });
+            if self.out.send(event).await.is_err() {
+                return false;
+            }
+            if removed {
+                let _ = self.notices.send(Notice::Removed(self.topic)).await;
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn tolerance_ms() -> u64 {
+    u64::try_from(CLOCK_TOLERANCE.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Whether something was sent about now, going by both our clocks
+fn is_recent(sent_at_ms: u64) -> bool {
+    protocol::messages::now_ms().abs_diff(sent_at_ms) <= tolerance_ms()
 }
 
 /// Drop IP addresses if there is a relay to reach them through. It keeps
@@ -1117,10 +1669,20 @@ fn without_ip_if_relayed(mut addr: EndpointAddr) -> EndpointAddr {
 
 fn is_importable(entry: &Entry) -> bool {
     let key = entry.key();
-    let known =
-        key.starts_with(MESSAGE_PREFIX.as_bytes()) || key.starts_with(NAME_PREFIX.as_bytes());
+    let known = [MESSAGE_PREFIX, NAME_PREFIX, ROOM_PREFIX]
+        .iter()
+        .any(|prefix| key.starts_with(prefix.as_bytes()));
     let size = usize::try_from(entry.content_len()).unwrap_or(usize::MAX);
     known && size > 0 && size <= MAX_MESSAGE_SIZE
+}
+
+/// Everything a room does, as one future, so stopping it stops it all
+async fn run_room(events: impl Future<Output = ()>, redialer: Redialer, knocker: Option<Knocker>) {
+    tokio::select! {
+        () = events => {}
+        () = redialer.run() => {}
+        Some(()) = OptionFuture::from(knocker.map(Knocker::run)) => {}
+    }
 }
 
 /// One per room: decode gossip traffic and forward it to the UI
@@ -1128,12 +1690,12 @@ async fn room_loop(
     mut ctx: RoomCtx,
     mut gossip: GossipReceiver,
     mut history: impl Stream<Item = anyhow::Result<LiveEvent>> + Unpin,
+    mut own: tokio_mpsc::Receiver<Incoming>,
 ) {
     ctx.publish_name().await;
-    for event in ctx.backfill().await {
-        if ctx.out.send(event).await.is_err() {
-            return;
-        }
+    let backlog = ctx.backfill().await;
+    if !ctx.forward(backlog).await {
+        return;
     }
     let mut history_open = true;
     // Often enough that nobody is listed much longer than the timeout
@@ -1147,7 +1709,7 @@ async fn room_loop(
     loop {
         let events = tokio::select! {
             event = gossip.next() => match event {
-                Some(event) => ctx.on_gossip(event).await.into_iter().collect(),
+                Some(event) => ctx.on_gossip(event).await,
                 None => break,
             },
             event = history.next(), if history_open => if let Some(event) = event {
@@ -1157,16 +1719,15 @@ async fn room_loop(
                 history_open = false;
                 Vec::new()
             },
+            Some(incoming) = own.recv() => ctx.ingest(incoming, true),
             () = tokio::time::sleep_until(ctx.presence.next_announcement()) => {
                 ctx.announce().await;
                 Vec::new()
             }
             _ = expiry.tick() => ctx.expire_members(),
         };
-        for event in events {
-            if ctx.out.send(event).await.is_err() {
-                return;
-            }
+        if !ctx.forward(events).await {
+            return;
         }
     }
 }
@@ -1188,6 +1749,16 @@ fn chat_message(
         action,
         sent_at,
     }
+}
+
+/// One line of at most `max` characters, whatever a peer sent
+fn clean_line(text: &str, max: usize) -> String {
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max)
+        .collect();
+    line.trim().to_owned()
 }
 
 fn sanitize_name(name: &str) -> String {

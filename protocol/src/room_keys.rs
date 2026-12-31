@@ -17,6 +17,10 @@ impl RoomKey {
         Self(rand::random())
     }
 
+    pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     pub(crate) fn cipher(&self) -> XChaCha20Poly1305 {
         // Built from the fixed-size array, so the key length can't be wrong
         // (unlike `new_from_slice`, which has to check it at runtime).

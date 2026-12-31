@@ -14,10 +14,13 @@
 //! * The topic id is bound as associated data, so a message can't be replayed
 //!   into a different room that happens to share a key.
 
+pub mod direct;
+pub mod founder;
 pub mod messages;
 pub mod room_keys;
 pub mod tickets;
 
+pub use founder::FounderProof;
 pub use messages::{Envelope, MessageId, Payload};
 pub use room_keys::RoomKey;
 pub use tickets::Ticket;

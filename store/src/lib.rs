@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use iridium_protocol::messages;
-use iridium_protocol::{EndpointId, MessageId, RoomId, RoomKey};
+use iridium_protocol::{EndpointId, FounderProof, MessageId, RoomId, RoomKey};
 use iroh::EndpointAddr;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -46,6 +46,26 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX messages_by_time ON messages (room, sent_at);
     ",
+    // 2: private conversations, subject lines, founders and bans
+    "
+    -- The other person, if this is a private conversation
+    ALTER TABLE rooms ADD COLUMN peer BLOB;
+    -- We wrote something while they weren't connected
+    ALTER TABLE rooms ADD COLUMN undelivered INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE rooms ADD COLUMN founder BLOB;
+    ALTER TABLE rooms ADD COLUMN founder_proof BLOB;
+    ALTER TABLE rooms ADD COLUMN subject TEXT NOT NULL DEFAULT '';
+    ALTER TABLE rooms ADD COLUMN subject_by BLOB;
+    ALTER TABLE rooms ADD COLUMN subject_at INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE bans (
+        room     BLOB NOT NULL REFERENCES rooms(topic) ON DELETE CASCADE,
+        id       BLOB NOT NULL,
+        -- 0 once unbanned, so an older ban can't come back
+        banned   INTEGER NOT NULL,
+        ruled_at INTEGER NOT NULL,
+        PRIMARY KEY (room, id)
+    );
+    ",
 ];
 
 const NICKNAME: &str = "nickname";
@@ -63,6 +83,15 @@ pub struct ChatMessage {
     pub sent_at: SystemTime,
 }
 
+/// A room's subject line, which IRC calls its topic
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subject {
+    /// Empty if it was cleared
+    pub text: String,
+    pub by: EndpointId,
+    pub set_at_ms: u64,
+}
+
 /// A room the user has joined with what is needed to join it again
 #[derive(Debug, Clone)]
 pub struct SavedRoom {
@@ -71,6 +100,8 @@ pub struct SavedRoom {
     pub key: RoomKey,
     /// Bootstrap peers from the invite the user joined with
     pub peers: Vec<EndpointAddr>,
+    /// The other person, if this is a private conversation
+    pub direct: Option<EndpointId>,
 }
 
 pub struct Store {
@@ -177,24 +208,26 @@ impl Store {
     pub fn rooms(&self) -> Result<Vec<SavedRoom>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT topic, name, key, peers FROM rooms ORDER BY joined_at, rowid")?;
+            .prepare("SELECT topic, name, key, peers, peer FROM rooms ORDER BY joined_at, rowid")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, [u8; 32]>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Vec<u8>>(2)?,
                 row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, Option<[u8; 32]>>(4)?,
             ))
         })?;
         let mut rooms = Vec::new();
         for row in rows {
-            let (topic, name, key, peers) = row?;
+            let (topic, name, key, peers, direct) = row?;
             let room = (|| -> Result<SavedRoom> {
                 Ok(SavedRoom {
                     topic: RoomId::from_bytes(topic),
                     name: name.clone(),
                     key: postcard::from_bytes(&key)?,
                     peers: postcard::from_bytes(&peers)?,
+                    direct: direct.map(|id| EndpointId::from_bytes(&id)).transpose()?,
                 })
             })();
             match room {
@@ -212,7 +245,8 @@ impl Store {
     /// If the database cannot be written to
     pub fn save_room(&self, room: &SavedRoom) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO rooms (topic, name, key, peers, joined_at) VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO rooms (topic, name, key, peers, joined_at, peer)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (topic) DO UPDATE SET
                 name = excluded.name, key = excluded.key, peers = excluded.peers",
             params![
@@ -221,6 +255,7 @@ impl Store {
                 postcard::to_stdvec(&room.key)?,
                 postcard::to_stdvec(&room.peers)?,
                 sql_ms(messages::now_ms()),
+                room.direct.as_ref().map(EndpointId::as_bytes),
             ],
         )?;
         Ok(())
@@ -237,9 +272,240 @@ impl Store {
         Ok(())
     }
 
+    /// Whether we wrote something in a private conversation that the other
+    /// person may not have received
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read
+    pub fn undelivered(&self, room: &RoomId) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT undelivered FROM rooms WHERE topic = ?1",
+                [room.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    /// # Errors
+    ///
+    /// If the database cannot be written to
+    pub fn set_undelivered(&self, room: &RoomId, undelivered: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE rooms SET undelivered = ?2 WHERE topic = ?1",
+            params![room.as_bytes(), undelivered],
+        )?;
+        Ok(())
+    }
+
+    //
+    // Subject line
+    //
+
+    /// The latest subject line, including one that was cleared
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read
+    pub fn subject(&self, room: &RoomId) -> Result<Option<Subject>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT subject, subject_by, subject_at FROM rooms
+                 WHERE topic = ?1 AND subject_by IS NOT NULL",
+                [room.as_bytes()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, [u8; 32]>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|(text, by, at)| {
+            Ok(Subject {
+                text,
+                by: EndpointId::from_bytes(&by)?,
+                set_at_ms: u64::try_from(at).unwrap_or_default(),
+            })
+        })
+        .transpose()
+    }
+
+    /// Set the subject line, unless we have a later one. If two were set in
+    /// the same millisecond, the author's key decides, so every member picks
+    /// the same one. Returns whether it was set.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written to
+    pub fn set_subject(&self, room: &RoomId, subject: &Subject) -> Result<bool> {
+        let updated = self.conn.execute(
+            "UPDATE rooms SET subject = ?2, subject_by = ?3, subject_at = ?4
+             WHERE topic = ?1 AND (subject_by IS NULL OR subject_at < ?4
+                OR (subject_at = ?4 AND subject_by < ?3))",
+            params![
+                room.as_bytes(),
+                subject.text,
+                subject.by.as_bytes(),
+                sql_ms(subject.set_at_ms),
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+
+    //
+    // Founder and bans
+    //
+
+    /// Who founded the room, if we have seen proof
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read
+    pub fn founder(&self, room: &RoomId) -> Result<Option<(EndpointId, FounderProof)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT founder, founder_proof FROM rooms
+                 WHERE topic = ?1 AND founder IS NOT NULL AND founder_proof IS NOT NULL",
+                [room.as_bytes()],
+                |row| Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, [u8; 32]>(1)?)),
+            )
+            .optional()?;
+        row.map(|(id, proof)| {
+            Ok((
+                EndpointId::from_bytes(&id)?,
+                FounderProof::from_bytes(proof),
+            ))
+        })
+        .transpose()
+    }
+
+    /// Remember who founded the room. Returns whether that was news. The
+    /// caller must have checked the proof.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written to
+    pub fn set_founder(
+        &self,
+        room: &RoomId,
+        id: &EndpointId,
+        proof: &FounderProof,
+    ) -> Result<bool> {
+        let updated = self.conn.execute(
+            "UPDATE rooms SET founder = ?2, founder_proof = ?3
+             WHERE topic = ?1 AND founder IS NULL",
+            params![room.as_bytes(), id.as_bytes(), proof.as_bytes()],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Ban or unban someone, unless we have a later ruling about them.
+    /// Returns whether it was recorded.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written to
+    pub fn rule(
+        &self,
+        room: &RoomId,
+        id: &EndpointId,
+        banned: bool,
+        ruled_at_ms: u64,
+    ) -> Result<bool> {
+        let updated = self.conn.execute(
+            "INSERT INTO bans (room, id, banned, ruled_at)
+             SELECT topic, ?2, ?3, ?4 FROM rooms WHERE topic = ?1
+             ON CONFLICT (room, id) DO UPDATE SET
+                banned = excluded.banned, ruled_at = excluded.ruled_at
+             WHERE excluded.ruled_at > ruled_at",
+            params![room.as_bytes(), id.as_bytes(), banned, sql_ms(ruled_at_ms)],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// When someone was last banned or unbanned
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read
+    pub fn ruled_at_ms(&self, room: &RoomId, id: &EndpointId) -> Result<Option<u64>> {
+        let at: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT ruled_at FROM bans WHERE room = ?1 AND id = ?2",
+                params![room.as_bytes(), id.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(at.and_then(|at| u64::try_from(at).ok()))
+    }
+
+    /// Everyone who is banned from the room now
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read
+    pub fn bans(&self, room: &RoomId) -> Result<Vec<EndpointId>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM bans WHERE room = ?1 AND banned ORDER BY ruled_at")?;
+        let rows = stmt.query_map([room.as_bytes()], |row| row.get::<_, [u8; 32]>(0))?;
+        let mut bans = Vec::new();
+        for row in rows {
+            if let Ok(id) = EndpointId::from_bytes(&row?) {
+                bans.push(id);
+            }
+        }
+        Ok(bans)
+    }
+
+    /// # Errors
+    ///
+    /// If the database cannot be read
+    pub fn is_banned(&self, room: &RoomId, id: &EndpointId) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM bans WHERE room = ?1 AND id = ?2 AND banned",
+                params![room.as_bytes(), id.as_bytes()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     //
     // Members
     //
+
+    /// The name of someone we share a room with. `None` if we don't, or if
+    /// they are banned from every room we do share.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read
+    pub fn acquaintance(&self, id: &EndpointId) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT m.name FROM members m JOIN rooms r ON r.topic = m.room
+                 WHERE m.id = ?1 AND m.name IS NOT NULL AND r.peer IS NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM bans b WHERE b.room = m.room AND b.id = m.id AND b.banned
+                    )
+                 LIMIT 1",
+                [id.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
 
     /// Remember a member's display name.
     ///
@@ -292,7 +558,8 @@ impl Store {
         Ok(names)
     }
 
-    /// Members we were most recently connected to, newest first.
+    /// Members we were most recently connected to, newest first, without
+    /// anyone who is banned.
     ///
     /// # Errors
     ///
@@ -300,6 +567,7 @@ impl Store {
     pub fn recent_peers(&self, room: &RoomId, limit: usize) -> Result<Vec<EndpointId>> {
         let mut stmt = self.conn.prepare(
             "SELECT id FROM members WHERE room = ?1 AND last_seen > 0
+                AND id NOT IN (SELECT id FROM bans WHERE room = ?1 AND banned)
              ORDER BY last_seen DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![room.as_bytes(), sql_count(limit)], |row| {
@@ -417,4 +685,110 @@ fn sql_ms(ms: u64) -> i64 {
 
 fn sql_count(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh::SecretKey;
+
+    use super::*;
+
+    fn id() -> EndpointId {
+        SecretKey::generate().public()
+    }
+
+    fn store_with_room(direct: Option<EndpointId>) -> (Store, RoomId) {
+        let store = Store::memory().unwrap();
+        let topic = FounderProof::generate().room_id(&id());
+        store
+            .save_room(&SavedRoom {
+                topic,
+                name: "test".into(),
+                key: RoomKey::generate(),
+                peers: vec![],
+                direct,
+            })
+            .unwrap();
+        (store, topic)
+    }
+
+    #[test]
+    fn upgrades_a_database_from_before_these_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        let (topic, key) = ([7_u8; 32], RoomKey::generate());
+        conn.execute(
+            "INSERT INTO rooms (topic, name, key, peers, joined_at) VALUES (?1, 'old', ?2, ?3, 1)",
+            params![
+                topic,
+                postcard::to_stdvec(&key).unwrap(),
+                postcard::to_stdvec(&Vec::<EndpointAddr>::new()).unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let store = Store::init(conn).unwrap();
+        let rooms = store.rooms().unwrap();
+        assert_eq!(rooms.len(), 1);
+        assert_eq!((rooms[0].name.as_str(), rooms[0].direct), ("old", None));
+        let room = RoomId::from_bytes(topic);
+        assert_eq!(store.subject(&room).unwrap(), None);
+        assert_eq!(store.founder(&room).unwrap(), None);
+    }
+
+    #[test]
+    fn the_latest_subject_wins_in_any_order() {
+        let (mut low, mut high) = (id(), id());
+        if low.as_bytes() > high.as_bytes() {
+            std::mem::swap(&mut low, &mut high);
+        }
+        let subject = |text: &str, by, set_at_ms| Subject {
+            text: text.into(),
+            by,
+            set_at_ms,
+        };
+        let old = subject("old", high, 1);
+        let (tied, winner) = (subject("tied", low, 2), subject("winner", high, 2));
+        for order in [[&old, &tied, &winner], [&winner, &tied, &old]] {
+            let (store, room) = store_with_room(None);
+            for s in order {
+                store.set_subject(&room, s).unwrap();
+            }
+            assert_eq!(store.subject(&room).unwrap(), Some(winner.clone()));
+        }
+    }
+
+    #[test]
+    fn an_old_ban_does_not_undo_an_unban() {
+        let ((store, room), bob) = (store_with_room(None), id());
+        assert!(store.rule(&room, &bob, true, 10).unwrap());
+        assert!(store.is_banned(&room, &bob).unwrap());
+        assert!(store.rule(&room, &bob, false, 20).unwrap());
+        assert!(!store.rule(&room, &bob, true, 10).unwrap());
+        assert!(!store.is_banned(&room, &bob).unwrap());
+        assert_eq!(store.bans(&room).unwrap(), []);
+    }
+
+    #[test]
+    fn banned_members_are_not_acquaintances_or_contacts() {
+        let ((store, room), bob) = (store_with_room(None), id());
+        assert_eq!(store.acquaintance(&bob).unwrap(), None);
+        store.set_name(&room, &bob, "bob").unwrap();
+        store.touch_peer(&room, &bob).unwrap();
+        assert_eq!(store.acquaintance(&bob).unwrap(), Some("bob".into()));
+        assert_eq!(store.recent_peers(&room, 8).unwrap(), [bob]);
+        store.rule(&room, &bob, true, 10).unwrap();
+        assert_eq!(store.acquaintance(&bob).unwrap(), None);
+        assert_eq!(store.recent_peers(&room, 8).unwrap(), []);
+    }
+
+    #[test]
+    fn a_conversation_alone_does_not_make_an_acquaintance() {
+        let bob = id();
+        let (store, room) = store_with_room(Some(bob));
+        store.set_name(&room, &bob, "bob").unwrap();
+        assert_eq!(store.rooms().unwrap()[0].direct, Some(bob));
+        assert_eq!(store.acquaintance(&bob).unwrap(), None);
+    }
 }

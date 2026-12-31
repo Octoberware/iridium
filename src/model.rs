@@ -49,6 +49,13 @@ pub struct Line {
 pub struct Room {
     pub id: RoomId,
     pub name: String,
+    /// The other person, if this is a private conversation
+    pub direct: Option<EndpointId>,
+    /// The subject line; empty if there is none
+    pub topic: String,
+    /// Who may kick and ban, once we know
+    pub founder: Option<EndpointId>,
+    pub banned: HashSet<EndpointId>,
     pub lines: Vec<Line>,
     /// Display names announced by members (id -> name)
     pub members: HashMap<EndpointId, String>,
@@ -72,13 +79,22 @@ pub struct Room {
 }
 
 impl Room {
-    pub fn new(id: RoomId, name: String) -> Self {
+    pub fn new(id: RoomId, name: String, direct: Option<EndpointId>) -> Self {
+        // Until they say hello themselves
+        let known_names = direct
+            .map(|peer| (peer, name.clone()))
+            .into_iter()
+            .collect();
         Self {
             id,
             name,
+            direct,
+            topic: String::new(),
+            founder: None,
+            banned: HashSet::new(),
             lines: Vec::new(),
             members: HashMap::new(),
-            known_names: HashMap::new(),
+            known_names,
             neighbors: HashSet::new(),
             unread: 0,
             highlights: 0,
@@ -122,6 +138,24 @@ impl Room {
             .or_else(|| self.known_names.get(id))
             .cloned()
             .unwrap_or_else(|| short_id(id))
+    }
+
+    /// What to call the room: its name, or the other person's current name
+    pub fn title(&self) -> String {
+        self.direct
+            .map_or_else(|| self.name.clone(), |peer| self.name_of(&peer))
+    }
+
+    /// Everyone we know a name for, online or not
+    pub fn everyone(&self) -> impl Iterator<Item = (EndpointId, String)> {
+        self.known_names
+            .keys()
+            .chain(
+                self.members
+                    .keys()
+                    .filter(|id| !self.known_names.contains_key(*id)),
+            )
+            .map(|id| (*id, self.name_of(id)))
     }
 
     /// Members sorted by display name for the member list

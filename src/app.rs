@@ -10,10 +10,10 @@ use iridium_net::{self as net, ChatMessage};
 use iridium_protocol::{EndpointId, MessageId, RoomId};
 
 use crate::composer::command::{self, Command, Parsed};
-use crate::model::{Author, Line, Room, Status};
+use crate::model::{Author, Line, Room, Status, short_id};
 use crate::{
     appearance::theme,
-    composer::{emoji, mention},
+    composer::{emoji, mention, target},
     ui,
 };
 
@@ -354,7 +354,13 @@ impl App {
             }
             Parsed::Command(cmd) => {
                 self.clear_draft(room);
-                self.run_command(room, cmd)
+                self.run_command(room, cmd).unwrap_or_else(|e| {
+                    if let Some(r) = self.room_mut(&room) {
+                        r.draft = input;
+                        r.system(e);
+                    }
+                    Task::none()
+                })
             }
             Parsed::Error(e) => {
                 // Keep the draft so it can be fixed.
@@ -415,7 +421,8 @@ impl App {
         });
     }
 
-    fn run_command(&mut self, room: RoomId, cmd: Command) -> Task<Message> {
+    /// An error means nothing was done, so the draft is kept for fixing
+    fn run_command(&mut self, room: RoomId, cmd: Command) -> Result<Task<Message>, String> {
         match cmd {
             Command::Help => {
                 if let Some(r) = self.room_mut(&room) {
@@ -434,7 +441,7 @@ impl App {
                 let name: String = name.chars().filter(|c| !c.is_control()).take(32).collect();
                 let name = name.trim().to_owned();
                 if name.is_empty() {
-                    return Task::none();
+                    return Ok(Task::none());
                 }
                 self.nickname.clone_from(&name);
                 for r in &mut self.rooms {
@@ -442,7 +449,49 @@ impl App {
                 }
                 self.send(net::Command::SetNickname(name));
             }
-            Command::Invite => self.send(net::Command::Invite { room }),
+            Command::Msg(args) => return self.message_privately(room, &args),
+            Command::Topic => {
+                if let Some(r) = self.room_mut(&room) {
+                    let topic = if r.topic.is_empty() {
+                        "No topic is set. Use /topic <text> to set one.".to_owned()
+                    } else {
+                        format!("Topic: {}", r.topic)
+                    };
+                    r.system(topic);
+                }
+            }
+            Command::SetTopic(text) => {
+                self.require_group(room)?;
+                let text = emoji::replace_shortcodes(&text);
+                let length = text.chars().count();
+                if length > net::MAX_SUBJECT_CHARS {
+                    return Err(format!(
+                        "That topic is too long ({length} characters, max {})",
+                        net::MAX_SUBJECT_CHARS
+                    ));
+                }
+                self.send(net::Command::SetSubject { room, text });
+            }
+            Command::Bans => self.list_bans(room),
+            Command::Kick(args) => {
+                let (id, reason) = self.moderation_target(room, &args)?;
+                self.send(net::Command::Kick { room, id, reason });
+            }
+            Command::Ban(args) => {
+                let (id, reason) = self.moderation_target(room, &args)?;
+                self.send(net::Command::Ban { room, id, reason });
+            }
+            Command::Unban(args) => {
+                let (id, _) = self.moderation_target(room, &args)?;
+                if !self.room(&room).is_some_and(|r| r.banned.contains(&id)) {
+                    return Err("They aren't banned".into());
+                }
+                self.send(net::Command::Unban { room, id });
+            }
+            Command::Invite => {
+                self.require_group(room)?;
+                self.send(net::Command::Invite { room });
+            }
             Command::Clear => {
                 if let Some(r) = self.room_mut(&room) {
                     r.lines.clear();
@@ -455,7 +504,117 @@ impl App {
             Command::Join(ticket) => self.send(net::Command::JoinRoom { ticket }),
             Command::Leave => self.send(net::Command::Leave { room }),
         }
-        Task::none()
+        Ok(Task::none())
+    }
+
+    fn require_group(&self, room: RoomId) -> Result<(), String> {
+        if self.room(&room).is_some_and(|r| r.direct.is_some()) {
+            return Err("That doesn't work in a private conversation".into());
+        }
+        Ok(())
+    }
+
+    /// `/msg`: open the conversation with someone from any of our rooms
+    fn message_privately(&mut self, room: RoomId, args: &str) -> Result<Task<Message>, String> {
+        let everyone: Vec<_> = self.rooms.iter().flat_map(Room::everyone).collect();
+        let picked = self.room_mut(&room).map(|r| std::mem::take(&mut r.picked));
+        let (peer, text) = target::split(args, &picked.unwrap_or_default(), &everyone)?;
+        if self.is_me(&peer) {
+            return Err("You can't message yourself".into());
+        }
+
+        if let Some(open) = self.rooms.iter().find(|r| r.direct == Some(peer)) {
+            let open = open.id;
+            self.show_room(open);
+            self.send_text(open, text, false);
+            return Ok(self.focus_composer(open));
+        }
+        let text = emoji::replace_shortcodes(text);
+        if text.len() > net::MAX_TEXT_BYTES {
+            return Err("That message is too long".into());
+        }
+        let name = everyone
+            .into_iter()
+            .find(|(id, _)| *id == peer)
+            .map_or_else(|| short_id(&peer), |(_, name)| name);
+        // The worker opens it and sends back `RoomOpened`, which shows it.
+        self.send(net::Command::Direct {
+            peer,
+            name,
+            text: (!text.is_empty()).then_some(text),
+        });
+        Ok(Task::none())
+    }
+
+    /// The member and reason in `/kick`, `/ban` and `/unban`. The worker
+    /// checks if we may, but this can say so without losing the draft.
+    fn moderation_target(
+        &mut self,
+        room: RoomId,
+        args: &str,
+    ) -> Result<(EndpointId, String), String> {
+        self.require_group(room)?;
+        let me = self.me();
+        let r = self.room_mut(&room).ok_or("You aren't in that room")?;
+        match r.founder {
+            Some(founder) if Some(founder) != me => {
+                return Err(format!(
+                    "Only {}, who founded this room, can do that",
+                    r.name_of(&founder)
+                ));
+            }
+            Some(_) => {}
+            None => {
+                return Err(
+                    "Nobody can do that here: this room has no known founder. Rooms made by older versions never do.".into(),
+                );
+            }
+        }
+        // Someone banned before we learned their name is only known by id.
+        let banned = r.banned.iter().map(|id| (*id, r.name_of(id)));
+        let everyone: Vec<_> = r.everyone().chain(banned).collect();
+        let picked = std::mem::take(&mut r.picked);
+        let (id, reason) = target::split(args, &picked, &everyone)?;
+        if Some(id) == me {
+            return Err("You can't do that to yourself".into());
+        }
+        Ok((id, reason.to_owned()))
+    }
+
+    fn list_bans(&mut self, room: RoomId) {
+        if let Some(r) = self.room_mut(&room) {
+            let mut names: Vec<String> = r
+                .banned
+                .iter()
+                .map(|id| format!("{} ({})", r.name_of(id), short_id(id)))
+                .collect();
+            names.sort_unstable();
+            r.system(if names.is_empty() {
+                "Nobody is banned from this room.".to_owned()
+            } else {
+                format!("Banned: {}", names.join(", "))
+            });
+        }
+    }
+
+    const fn me(&self) -> Option<EndpointId> {
+        match &self.status {
+            Status::Online { id } => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn is_me(&self, id: &EndpointId) -> bool {
+        self.me() == Some(*id)
+    }
+
+    /// Someone's name in a room, including our own
+    fn name_in(&self, room: RoomId, id: &EndpointId) -> String {
+        if self.is_me(id) {
+            return self.nickname.clone();
+        }
+        self.room(&room)
+            .map_or_else(|| short_id(id), |r| r.name_of(id))
     }
 
     // ---- autocomplete --------------------------------------------------
@@ -646,21 +805,14 @@ impl App {
             E::RoomOpened {
                 room,
                 name,
-                restored,
-            } => return self.on_room_opened(room, &name, restored),
+                direct,
+                requested,
+            } => return self.on_room_opened(room, name, direct, requested),
             E::History {
                 room,
                 messages,
                 names,
-            } => {
-                let lines: Vec<Line> = messages.into_iter().map(|m| self.line_for(m)).collect();
-                if let Some(r) = self.room_mut(&room) {
-                    r.known_names.extend(names);
-                    for line in lines {
-                        r.push_line(line);
-                    }
-                }
-            }
+            } => self.on_history(room, messages, names),
             E::RoomClosed(room) => {
                 self.rooms.retain(|r| r.id != room);
                 for (_, state) in self.panes.iter_mut() {
@@ -678,22 +830,24 @@ impl App {
             }
 
             E::Message { room, message } => self.on_message(room, message),
-            E::Member { room, id, name } => {
-                if let Some(r) = self.room_mut(&room) {
-                    r.known_names.insert(id, name.clone());
-                    match r.members.insert(id, name.clone()) {
-                        None => r.event(format!("→ {name} joined")),
-                        Some(old) if old != name => {
-                            r.event(format!("{old} is now known as {name}"));
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
+            E::Member { room, id, name } => self.on_member(room, id, &name),
             E::Name { room, id, name } => {
                 if let Some(r) = self.room_mut(&room) {
                     r.known_names.insert(id, name);
                 }
+            }
+            E::Subject {
+                room,
+                subject,
+                recent,
+            } => self.on_subject(room, subject, recent),
+            E::Founder { room, id } => {
+                if let Some(r) = self.room_mut(&room) {
+                    r.founder = Some(id);
+                }
+            }
+            E::Kicked { .. } | E::Banned { .. } | E::Unbanned { .. } | E::Removed { .. } => {
+                self.on_moderation(event);
             }
             E::MemberLeft { room, id } => {
                 if let Some(r) = self.room_mut(&room) {
@@ -723,9 +877,139 @@ impl App {
         Task::none()
     }
 
-    fn on_room_opened(&mut self, room: RoomId, name: &str, restored: bool) -> Task<Message> {
-        let mut r = Room::new(room, name.to_owned());
-        if !restored {
+    fn on_history(
+        &mut self,
+        room: RoomId,
+        messages: Vec<ChatMessage>,
+        names: Vec<(EndpointId, String)>,
+    ) {
+        let lines: Vec<Line> = messages.into_iter().map(|m| self.line_for(m)).collect();
+        if let Some(r) = self.room_mut(&room) {
+            r.known_names.extend(names);
+            for line in lines {
+                r.push_line(line);
+            }
+        }
+    }
+
+    fn on_member(&mut self, room: RoomId, id: EndpointId, name: &str) {
+        if let Some(r) = self.room_mut(&room) {
+            r.known_names.insert(id, name.to_owned());
+            match r.members.insert(id, name.to_owned()) {
+                None => r.event(format!("→ {name} joined")),
+                Some(old) if old != name => {
+                    r.event(format!("{old} is now known as {name}"));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    fn on_subject(&mut self, room: RoomId, subject: net::Subject, recent: bool) {
+        let by = self.name_in(room, &subject.by);
+        if let Some(r) = self.room_mut(&room) {
+            if recent {
+                r.event(if subject.text.is_empty() {
+                    format!("{by} cleared the topic")
+                } else {
+                    format!("{by} changed the topic to: {}", subject.text)
+                });
+            }
+            r.topic = subject.text;
+        }
+    }
+
+    /// Someone was kicked, banned or unbanned, possibly us
+    fn on_moderation(&mut self, event: net::Event) {
+        use net::Event as E;
+        let because = |reason: &str| {
+            if reason.is_empty() {
+                String::new()
+            } else {
+                format!(": {reason}")
+            }
+        };
+        match event {
+            E::Kicked {
+                room,
+                id,
+                by,
+                reason,
+            } => {
+                let by = self.name_in(room, &by);
+                if let Some(r) = self.room_mut(&room) {
+                    let name = r.name_of(&id);
+                    r.members.remove(&id);
+                    r.event(format!("← {by} kicked {name}{}", because(&reason)));
+                }
+            }
+            E::Banned {
+                room,
+                id,
+                by,
+                reason,
+                recent,
+            } => {
+                let by = self.name_in(room, &by);
+                if let Some(r) = self.room_mut(&room) {
+                    let name = r.name_of(&id);
+                    r.members.remove(&id);
+                    r.banned.insert(id);
+                    if recent {
+                        r.event(format!("← {by} banned {name}{}", because(&reason)));
+                    }
+                }
+            }
+            E::Unbanned {
+                room,
+                id,
+                by,
+                recent,
+            } => {
+                let by = self.name_in(room, &by);
+                if let Some(r) = self.room_mut(&room) {
+                    r.banned.remove(&id);
+                    if recent {
+                        let name = r.name_of(&id);
+                        r.event(format!("{by} unbanned {name}"));
+                    }
+                }
+            }
+            // The room closes next, so this can't go in its message list.
+            E::Removed {
+                room,
+                by,
+                reason,
+                banned,
+            } => {
+                let by = self.name_in(room, &by);
+                let what = if banned { "banned" } else { "kicked" };
+                let name = self.room(&room).map(Room::title).unwrap_or_default();
+                self.error = Some(format!(
+                    "{by} {what} you from \"{name}\"{}",
+                    because(&reason)
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_room_opened(
+        &mut self,
+        room: RoomId,
+        name: String,
+        direct: Option<EndpointId>,
+        requested: bool,
+    ) -> Task<Message> {
+        let mut r = Room::new(room, name, direct);
+        if requested && direct.is_some() {
+            r.system(format!(
+                "Only you and {} can read this conversation.",
+                r.title()
+            ));
+            r.system("They get your messages when you are both online.");
+        } else if requested {
+            let name = &r.name;
             r.system(format!("Joined {name}. All messages are e2e encrypted and are stored locally on users' devices."));
             r.system("Use \"invite\" in the toolbar to get an invite code.");
         }
@@ -733,12 +1017,15 @@ impl App {
         self.rooms.push(r);
 
         if let Some(state) = self.panes.get_mut(self.focus)
-            && (!restored || state.room.is_none())
+            && (requested || state.room.is_none())
         {
             state.room = Some(room);
         }
 
-        self.focus_composer(room)
+        if requested || self.focused_room() == Some(room) {
+            return self.focus_composer(room);
+        }
+        Task::none()
     }
 
     fn on_message(&mut self, room: RoomId, message: ChatMessage) {
@@ -749,7 +1036,8 @@ impl App {
             r.push_line(line);
             if !visible {
                 r.unread = r.unread.saturating_add(1);
-                if highlight {
+                // Every private message is meant for us
+                if highlight || r.direct.is_some() {
                     r.highlights = r.highlights.saturating_add(1);
                 }
             }
@@ -757,10 +1045,7 @@ impl App {
     }
 
     fn line_for(&self, message: ChatMessage) -> Line {
-        let me = match &self.status {
-            Status::Online { id } => Some(*id),
-            _ => None,
-        };
+        let me = self.me();
 
         let ChatMessage {
             id,
@@ -861,5 +1146,197 @@ impl App {
         stack![screen]
             .push(self.about_open.then(ui::about::view))
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh::SecretKey;
+
+    use super::*;
+
+    struct Fixture {
+        app: App,
+        sent: mpsc::Receiver<net::Command>,
+        me: EndpointId,
+        bob: EndpointId,
+        room: RoomId,
+    }
+
+    fn id() -> EndpointId {
+        SecretKey::generate().public()
+    }
+
+    fn room_id(byte: u8) -> RoomId {
+        RoomId::from_bytes([byte; 32])
+    }
+
+    impl Fixture {
+        /// Online in a room with bob
+        fn new() -> Self {
+            let (commands, sent) = mpsc::channel(16);
+            let (app, _) = App::new();
+            let (me, bob, room) = (id(), id(), room_id(1));
+            let mut fixture = Self {
+                app,
+                sent,
+                me,
+                bob,
+                room,
+            };
+            fixture.event(net::Event::Ready {
+                commands,
+                nickname: None,
+            });
+            fixture.app.nickname = "ada".into();
+            fixture.event(net::Event::Started { id: me });
+            fixture.event(net::Event::RoomOpened {
+                room,
+                name: "club".into(),
+                direct: None,
+                requested: true,
+            });
+            fixture.event(net::Event::Member {
+                room,
+                id: bob,
+                name: "bob".into(),
+            });
+            fixture
+        }
+
+        fn event(&mut self, event: net::Event) {
+            let _ = self.app.update(Message::Net(event));
+        }
+
+        fn enter(&mut self, room: RoomId, text: &str) -> Option<net::Command> {
+            let _ = self.app.update(Message::DraftChanged(room, text.into()));
+            let _ = self.app.update(Message::Send(room));
+            self.sent.try_recv().ok()
+        }
+
+        fn room(&self) -> &Room {
+            self.app.room(&self.room).unwrap()
+        }
+
+        fn last_line(&self) -> &str {
+            &self.room().lines.last().unwrap().text
+        }
+    }
+
+    #[test]
+    fn msg_opens_a_conversation_then_reuses_it() {
+        let mut f = Fixture::new();
+        let sent = f.enter(f.room, "/msg bob psst");
+        assert!(matches!(
+            sent,
+            Some(net::Command::Direct { peer, text: Some(text), .. })
+                if peer == f.bob && text == "psst"
+        ));
+
+        let private = room_id(2);
+        f.event(net::Event::RoomOpened {
+            room: private,
+            name: "bob".into(),
+            direct: Some(f.bob),
+            requested: true,
+        });
+        assert_eq!(f.app.focused_room(), Some(private));
+        assert_eq!(f.app.room(&private).unwrap().title(), "bob");
+
+        let _ = f.app.update(Message::Select(f.room));
+        let sent = f.enter(f.room, "/msg bob again");
+        assert!(matches!(
+            sent,
+            Some(net::Command::Send { room, text, .. }) if room == private && text == "again"
+        ));
+        assert_eq!(f.app.focused_room(), Some(private));
+    }
+
+    #[test]
+    fn incoming_conversation_is_flagged_but_does_not_take_over() {
+        let mut f = Fixture::new();
+        let private = room_id(2);
+        f.event(net::Event::RoomOpened {
+            room: private,
+            name: "bob".into(),
+            direct: Some(f.bob),
+            requested: false,
+        });
+        f.event(net::Event::Message {
+            room: private,
+            message: ChatMessage {
+                id: MessageId::random(),
+                from: f.bob,
+                text: "psst".into(),
+                mentions: vec![],
+                action: false,
+                sent_at: std::time::SystemTime::now(),
+            },
+        });
+        assert_eq!(f.app.focused_room(), Some(f.room));
+        assert_eq!(f.app.room(&private).unwrap().highlights, 1);
+    }
+
+    #[test]
+    fn a_command_that_fails_keeps_the_draft() {
+        let mut f = Fixture::new();
+        assert!(f.enter(f.room, "/msg bbo a long message").is_none());
+        assert_eq!(f.room().draft, "/msg bbo a long message");
+        assert!(f.last_line().contains("Nobody here is called bbo"));
+    }
+
+    #[test]
+    fn only_the_founder_gets_to_kick() {
+        let mut f = Fixture::new();
+        let room = f.room;
+        assert!(f.enter(room, "/kick bob").is_none());
+        assert!(f.last_line().contains("no known founder"));
+
+        f.event(net::Event::Founder { room, id: f.bob });
+        assert!(f.enter(room, "/kick bob").is_none());
+        assert!(f.last_line().contains("Only bob"));
+
+        let mut f = Fixture::new();
+        f.event(net::Event::Founder { room, id: f.me });
+        let sent = f.enter(room, "/kick bob too loud");
+        assert!(matches!(
+            sent,
+            Some(net::Command::Kick { id, reason, .. }) if id == f.bob && reason == "too loud"
+        ));
+        assert!(f.enter(room, "/unban bob").is_none(), "not banned");
+    }
+
+    #[test]
+    fn shows_topic_and_ban_changes() {
+        let mut f = Fixture::new();
+        let (room, me, bob) = (f.room, f.me, f.bob);
+        let subject = |text: &str| net::Subject {
+            text: text.into(),
+            by: bob,
+            set_at_ms: 1,
+        };
+        f.event(net::Event::Subject {
+            room,
+            subject: subject("welcome"),
+            recent: false,
+        });
+        assert_eq!(f.room().topic, "welcome");
+        assert_ne!(f.last_line(), "bob changed the topic to: welcome");
+        f.event(net::Event::Subject {
+            room,
+            subject: subject("hi"),
+            recent: true,
+        });
+        assert_eq!(f.last_line(), "bob changed the topic to: hi");
+
+        f.event(net::Event::Banned {
+            room,
+            id: bob,
+            by: me,
+            reason: "spam".into(),
+            recent: true,
+        });
+        assert_eq!(f.last_line(), "← ada banned bob: spam");
+        assert!(f.room().members.is_empty());
     }
 }

@@ -126,7 +126,7 @@ pub fn resolve(text: &str, candidates: &[(EndpointId, &str)]) -> Vec<EndpointId>
 }
 
 /// Does `rest` start with `name` (case-insensitively), followed by a boundary?
-fn matches_at(rest: &str, name: &str) -> bool {
+pub fn matches_at(rest: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }

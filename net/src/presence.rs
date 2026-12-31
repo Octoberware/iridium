@@ -89,6 +89,12 @@ impl Presence {
         self.members.remove(&id).is_some()
     }
 
+    /// Someone was removed by the founder. Returns `false` if they weren't
+    /// listed as online.
+    pub fn remove(&mut self, id: &EndpointId) -> bool {
+        self.members.remove(id).is_some()
+    }
+
     /// Remove and return the members who have been silent for too long. Those
     /// we are connected to are online whether or not they say so.
     pub fn expire(

@@ -64,43 +64,24 @@ fn sidebar<'a>(app: &'a App, me: &EndpointId) -> Element<'a, Message> {
     .align_y(Alignment::Center)
     .padding([6, 8]);
 
-    let focused_room = app.focused_room();
-    let rooms = app.rooms.iter().fold(column![].spacing(1), |col, room| {
-        let open = app.is_visible(room.id);
-        let focused = focused_room == Some(room.id);
-        // "@" when someone mentioned you, else a dot for plain unread
-        let indicator: Element<'_, Message> = if room.highlights > 0 {
-            text("@")
-                .size(12)
-                .font(theme::FONT_BOLD)
-                .style(theme::text::highlight)
-                .into()
-        } else if room.unread > 0 {
-            text("●").size(9).style(theme::text::unread).into()
-        } else {
-            Space::new().width(Length::Fixed(0.0)).into()
-        };
-        let label = row![
-            container(indicator)
-                .width(Length::Fixed(12.0))
-                .align_x(Alignment::Center),
-            text(&room.name).style(if room.unread > 0 {
-                theme::text::primary
-            } else {
-                theme::text::secondary
-            }),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(2);
-
-        col.push(
-            button(label)
-                .width(Fill)
-                .padding([3, 6])
-                .style(theme::button::sidebar_buffer(open, focused))
-                .on_press(Message::Select(room.id)),
-        )
-    });
+    let list = |private: bool| {
+        app.rooms
+            .iter()
+            .filter(move |room| room.direct.is_some() == private)
+            .map(|room| room_button(app, room))
+    };
+    let mut rooms = column(list(false)).spacing(1);
+    if app.rooms.iter().any(|room| room.direct.is_some()) {
+        let heading = text("private").size(11).style(theme::text::timestamp);
+        rooms = rooms
+            .push(container(heading).padding(Padding {
+                top: 8.0,
+                right: 6.0,
+                bottom: 2.0,
+                left: 6.0,
+            }))
+            .extend(list(true));
+    }
 
     let mut col = column![
         header,
@@ -134,6 +115,43 @@ fn sidebar<'a>(app: &'a App, me: &EndpointId) -> Element<'a, Message> {
         })
         .width(Length::Fixed(SIDEBAR_WIDTH))
         .height(Fill)
+        .into()
+}
+
+/// One room or private conversation in the sidebar
+fn room_button<'a>(app: &App, room: &Room) -> Element<'a, Message> {
+    let open = app.is_visible(room.id);
+    let focused = app.focused_room() == Some(room.id);
+    // "@" when someone mentioned you, else a dot for plain unread
+    let indicator: Element<'_, Message> = if room.highlights > 0 {
+        text("@")
+            .size(12)
+            .font(theme::FONT_BOLD)
+            .style(theme::text::highlight)
+            .into()
+    } else if room.unread > 0 {
+        text("●").size(9).style(theme::text::unread).into()
+    } else {
+        Space::new().width(Length::Fixed(0.0)).into()
+    };
+    let label = row![
+        container(indicator)
+            .width(Length::Fixed(12.0))
+            .align_x(Alignment::Center),
+        text(room.title()).style(if room.unread > 0 {
+            theme::text::primary
+        } else {
+            theme::text::secondary
+        }),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(2);
+
+    button(label)
+        .width(Fill)
+        .padding([3, 6])
+        .style(theme::button::sidebar_buffer(open, focused))
+        .on_press(Message::Select(room.id))
         .into()
 }
 
@@ -228,8 +246,17 @@ fn pane_view<'a>(
         .style(theme::container::buffer(focused))
 }
 
-/// Formatted as "<room name> - <#> member(s)"
+/// Formatted as "<room name> - <#> member(s)", or "<name> - private"
 fn title_text(room: &Room) -> String {
+    if room.direct.is_some() {
+        let name = room.title();
+        let waiting = if room.neighbors.is_empty() {
+            format!(" · waiting for {name}")
+        } else {
+            String::new()
+        };
+        return format!("{name} - private{waiting}");
+    }
     let count = room.members.len().saturating_add(1); // + me
     let members = if count == 1 { "member" } else { "members" };
     let waiting = if room.neighbors.is_empty() {
@@ -244,12 +271,14 @@ fn controls<'a>(pane: Pane, state: &PaneState, room: Option<&Room>) -> Element<'
     let mut controls = row![].spacing(2).align_y(Alignment::Center);
 
     if let Some(room) = room {
-        controls = controls
-            .push(control(
+        if room.direct.is_none() {
+            controls = controls.push(control(
                 "invite",
                 "Copy an invite to this room",
                 Message::Invite(room.id),
-            ))
+            ));
+        }
+        controls = controls
             .push(control(
                 if state.show_members {
                     "nicks ▸"
@@ -318,7 +347,7 @@ fn room_body<'a>(
     }
 
     let composer = container(
-        text_input(&format!("Message {}", room.name), &room.draft)
+        text_input(&format!("Message {}", room.title()), &room.draft)
             .id(room.composer.clone())
             .on_input(move |v| Message::DraftChanged(room.id, v))
             .on_submit(Message::Send(room.id))
@@ -328,11 +357,12 @@ fn room_body<'a>(
     .style(theme::container::input_bar)
     .width(Fill);
 
-    // The invite strip and the autocomplete list come and go. Each lives in a
+    // The topic, the invite strip and the autocomplete list come and go. Each lives in a
     // slot whose outer widget is always a `container`, so iced's widget tree
     // keeps the same shape and the composer below keeps keyboard focus.
     // (Inserting them directly, or swapping a `Space` for them, drops focus:
     // confirmed by typing into the running app.)
+    let topic = slot((!room.topic.is_empty()).then(|| topic_strip(&room.topic)));
     let invite = slot(
         room.invite
             .as_deref()
@@ -341,7 +371,7 @@ fn room_body<'a>(
     let suggestions = app.suggestions(room.id);
     let completion =
         slot((!suggestions.is_empty()).then(|| completion_list(app, room, suggestions)));
-    column![invite, middle, completion, composer].into()
+    column![topic, invite, middle, completion, composer].into()
 }
 
 /// A place in the layout for something that is sometimes shown.
@@ -423,6 +453,19 @@ fn completion_list<'a>(
         left: 10.0,
     })
     .into()
+}
+
+/// The room's subject line, above the messages
+fn topic_strip(topic: &str) -> Element<'_, Message> {
+    container(text(topic).size(12).style(theme::text::secondary))
+        .padding(Padding {
+            top: 6.0,
+            right: 10.0,
+            bottom: 0.0,
+            left: 10.0,
+        })
+        .width(Fill)
+        .into()
 }
 
 /// The last invite, in a read-only field so it can be selected and copied.
@@ -621,14 +664,15 @@ fn split_by_mentions(
 }
 
 fn member_list<'a>(app: &'a App, me: &EndpointId, room: &'a Room) -> Element<'a, Message> {
-    let mine =
-        text(app.nickname.as_str()).style(theme::text::nickname(theme::nick_color(me.as_bytes())));
-    let names =
-        room.sorted_members()
-            .into_iter()
-            .fold(column![mine].spacing(2), |col, (id, name)| {
-                col.push(text(name).style(theme::text::nickname(theme::nick_color(id.as_bytes()))))
-            });
+    let entry = |id: &EndpointId, name: &str| {
+        // IRC's mark for who is in charge
+        let mark = if room.founder == Some(*id) { "@" } else { "" };
+        text(format!("{mark}{name}")).style(theme::text::nickname(theme::nick_color(id.as_bytes())))
+    };
+    let names = room.sorted_members().into_iter().fold(
+        column![entry(me, &app.nickname)].spacing(2),
+        |col, (id, name)| col.push(entry(&id, name)),
+    );
 
     container(
         scrollable(names)
