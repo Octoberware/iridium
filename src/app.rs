@@ -702,6 +702,13 @@ impl App {
                     r.event(format!("← {name} left"));
                 }
             }
+            E::MemberTimedOut { room, id } => {
+                if let Some(r) = self.room_mut(&room) {
+                    let name = r.name_of(&id);
+                    r.members.remove(&id);
+                    r.event(format!("← {name} timed out"));
+                }
+            }
             E::NeighborUp { room, id } => {
                 if let Some(r) = self.room_mut(&room) {
                     r.neighbors.insert(id);

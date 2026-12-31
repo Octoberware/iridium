@@ -8,6 +8,9 @@
 //! Nothing here depends on a UI toolkit: `Command` and `Event` are the whole
 //! interface to the app.
 
+mod presence;
+mod redial;
+
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
@@ -26,7 +29,7 @@ use iridium_store::{SavedRoom, Store, identity};
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
-use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
+use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr};
 use iroh_blobs::{BlobsProtocol, Hash, api::Store as BlobStore};
 use iroh_docs::api::Doc;
 use iroh_docs::engine::LiveEvent;
@@ -36,6 +39,10 @@ use iroh_docs::{AuthorId, Capability, ContentStatus, Entry, NamespaceSecret};
 use iroh_gossip::api::{ApiError, Event as GossipEvent, GossipReceiver, GossipSender};
 use iroh_gossip::{ALPN as GOSSIP_ALPN, Gossip, TopicId};
 use tokio::sync::watch;
+use tokio::time::{Instant, MissedTickBehavior};
+
+use crate::presence::{Hello, Presence};
+use crate::redial::{Links, Redialer};
 
 /// Part of this crate's interface, since `Event` carries them
 pub use iridium_store::ChatMessage;
@@ -46,7 +53,7 @@ const MAX_MESSAGE_SIZE: usize = 16 * 1024;
 pub const MAX_TEXT_BYTES: usize = 12 * 1024;
 /// At most this many @-mentions per message (32 bytes each on the wire)
 pub const MAX_MENTIONS: usize = 32;
-/// How many extra bootstrap peers from our own ticket to pass on in invites
+/// How many other members to list in an invite, besides ourselves
 const MAX_FORWARDED_PEERS: usize = 4;
 /// How many recently seen members to dial when rejoining a saved room
 const MAX_REJOIN_PEERS: usize = 8;
@@ -118,7 +125,7 @@ pub enum Event {
         room: RoomId,
         message: ChatMessage,
     },
-    /// A member announced (or re-announced) their display name
+    /// A member came online, or changed their display name
     Member {
         room: RoomId,
         id: EndpointId,
@@ -131,6 +138,11 @@ pub enum Event {
     },
     /// A member left the current room
     MemberLeft {
+        room: RoomId,
+        id: EndpointId,
+    },
+    /// A member went silent without saying goodbye, such as after a crash
+    MemberTimedOut {
         room: RoomId,
         id: EndpointId,
     },
@@ -149,12 +161,47 @@ pub enum Event {
     Error(String),
 }
 
+/// How often things happen in a room. Tests shorten these.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// How often to tell the room we are still here
+    pub heartbeat: Duration,
+    /// How long a member can be silent before they count as gone. Leaves room
+    /// for a few lost heartbeats.
+    pub member_timeout: Duration,
+    /// How soon to introduce ourselves to someone new. Everyone picks a random
+    /// moment in this window, so a big room doesn't answer all at once.
+    pub introduce_within: Duration,
+    /// How long to be alone in a room before dialing its members again
+    pub redial_first: Duration,
+    /// The wait doubles after each failed try, up to this
+    pub redial_max: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            heartbeat: Duration::from_secs(30),
+            member_timeout: Duration::from_secs(100),
+            introduce_within: Duration::from_millis(1500),
+            redial_first: Duration::from_secs(5),
+            redial_max: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Between 80% and 120% of `duration`, so that members don't act in step
+fn jitter(duration: Duration) -> Duration {
+    duration.mul_f64(rand::random::<f64>().mul_add(0.4, 0.8))
+}
+
 #[derive(Debug, Clone)]
 pub struct NetOptions {
     /// If `true`, do not use relays, do not perform DNS lookup, and bind to localhost
     pub local_only: bool,
     pub data_dir: Option<PathBuf>,
     pub keychain: bool,
+    pub timing: Timing,
 }
 
 impl Default for NetOptions {
@@ -163,6 +210,7 @@ impl Default for NetOptions {
             local_only: false,
             data_dir: None,
             keychain: true,
+            timing: Timing::default(),
         }
     }
 }
@@ -305,6 +353,8 @@ struct Node {
     /// Shared with every room task, so a /nick change reaches them all.
     nickname: watch::Sender<String>,
     rooms: HashMap<RoomId, RoomState>,
+    links: Links,
+    timing: Timing,
     store: SharedStore,
     out: mpsc::Sender<Event>,
 }
@@ -317,6 +367,14 @@ struct RoomState {
     /// Peers from the ticket we joined with; passed on in our own invites.
     bootstrap: Vec<EndpointAddr>,
     task: tokio::task::JoinHandle<()>,
+}
+
+impl RoomState {
+    /// Stop the room's task and wait until it has really stopped
+    async fn stop(&mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl Node {
@@ -413,6 +471,8 @@ impl Node {
             lookup,
             nickname: watch::Sender::new(nickname),
             rooms: HashMap::new(),
+            links: Links::default(),
+            timing: opts.timing,
             store,
             out,
         })
@@ -482,17 +542,8 @@ impl Node {
                 }
             }
             Command::Invite { room } => {
-                let me = self.endpoint.id();
+                let peers = self.invite_peers(room).await?;
                 let state = self.room(&room)?;
-                let mut peers = vec![self.endpoint.addr()];
-                peers.extend(
-                    state
-                        .bootstrap
-                        .iter()
-                        .filter(|p| p.id != me)
-                        .take(MAX_FORWARDED_PEERS)
-                        .cloned(),
-                );
                 let ticket = Ticket::new(state.name.clone(), room, state.key.clone(), peers);
                 let event = Event::Invite {
                     room,
@@ -506,6 +557,40 @@ impl Node {
             Command::Leave { room } => self.leave(room).await,
         }
         Ok(())
+    }
+
+    /// Who an invite should tell the new member to contact: us, then the
+    /// members we are connected to now, then those from our own invite.
+    async fn invite_peers(&self, room: RoomId) -> Result<Vec<EndpointAddr>> {
+        let state = self.room(&room)?;
+        let me = self.endpoint.id();
+        let connected = self.links.in_room(room);
+
+        let mut others = Vec::new();
+        for id in connected.iter().take(MAX_FORWARDED_PEERS) {
+            let addrs = self.endpoint.remote_info(*id).await.map(|info| {
+                info.into_addrs()
+                    .map(|a| a.addr().clone())
+                    .collect::<Vec<_>>()
+            });
+            others.push(EndpointAddr::from_parts(*id, addrs.unwrap_or_default()));
+        }
+        others.extend(
+            state
+                .bootstrap
+                .iter()
+                .filter(|p| p.id != me && !connected.contains(&p.id))
+                .cloned(),
+        );
+
+        let mut peers = vec![self.endpoint.addr()];
+        peers.extend(
+            others
+                .into_iter()
+                .take(MAX_FORWARDED_PEERS)
+                .map(without_ip_if_relayed),
+        );
+        Ok(peers)
     }
 
     async fn send(
@@ -566,7 +651,10 @@ impl Node {
 
     async fn leave(&mut self, room: RoomId) {
         with_store(&self.store, |s| s.delete_room(&room));
-        if let Some(state) = self.rooms.remove(&room) {
+        if let Some(mut state) = self.rooms.remove(&room) {
+            // Stopped first, so no heartbeat can follow the goodbye.
+            state.stop().await;
+            self.links.close_room(room);
             let bye = protocol::messages::encode(
                 self.endpoint.secret_key(),
                 &state.key,
@@ -579,7 +667,6 @@ impl Node {
                     let _ = state.sender.broadcast(bye).await;
                 }
                 tokio::time::sleep(BYE_GRACE).await;
-                state.task.abort();
                 let _ = state.doc.leave().await;
                 let id = state.doc.id();
                 let _ = state.doc.close().await;
@@ -612,14 +699,7 @@ impl Node {
             self.lookup.add_endpoint_info(peer.clone());
         }
 
-        let mut contacts = peers.clone();
-        let recent = with_store(&self.store, |s| s.recent_peers(&topic, MAX_REJOIN_PEERS))
-            .unwrap_or_default();
-        for id in recent {
-            if id != me && !contacts.iter().any(|p| p.id == id) {
-                contacts.push(EndpointAddr::new(id));
-            }
-        }
+        let contacts = self.contacts(topic, &peers);
         let contact_ids = contacts.iter().map(|p| p.id).collect();
 
         let (sender, receiver) = self.gossip.subscribe(topic, contact_ids).await?.split();
@@ -650,18 +730,22 @@ impl Node {
             },
         )
         .await;
-        let messages = with_store(&self.store, |s| s.recent_messages(&topic, HISTORY_LIMIT))
-            .unwrap_or_default();
-        let names = with_store(&self.store, |s| s.names(&topic)).unwrap_or_default();
-        if !messages.is_empty() || !names.is_empty() {
-            let history = Event::History {
-                room: topic,
-                messages,
-                names,
-            };
-            emit(&mut self.out, history).await;
-        }
+        self.emit_history(topic).await;
 
+        let (connected, is_connected) = watch::channel(false);
+        let redialer = Redialer {
+            room: topic,
+            me,
+            endpoint: self.endpoint.clone(),
+            gossip: self.gossip.clone(),
+            sender: sender.clone(),
+            store: self.store.clone(),
+            links: self.links.clone(),
+            invited_by: peers.iter().map(|p| p.id).collect(),
+            connected: is_connected,
+            timing: self.timing,
+            dialed: HashMap::new(),
+        };
         let ctx = RoomCtx {
             topic,
             key: key.clone(),
@@ -673,10 +757,20 @@ impl Node {
             author: self.author,
             blobs: self.blobs.clone(),
             pending: HashSet::new(),
+            presence: Presence::new(self.timing.member_timeout, Instant::now()),
+            links: self.links.clone(),
+            connected,
+            timing: self.timing,
             store: self.store.clone(),
             out: self.out.clone(),
         };
-        let task = tokio::spawn(room_loop(ctx, receiver, doc_events));
+        // One task for both, so stopping it stops everything the room does
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                () = room_loop(ctx, receiver, doc_events) => {}
+                () = redialer.run() => {}
+            }
+        });
 
         self.rooms.insert(
             topic,
@@ -692,9 +786,41 @@ impl Node {
         Ok(())
     }
 
+    /// Who to dial when opening a room: the peers it was saved with, then the
+    /// members we were connected to most recently
+    fn contacts(&self, room: RoomId, peers: &[EndpointAddr]) -> Vec<EndpointAddr> {
+        let mut contacts = peers.to_vec();
+        let recent = with_store(&self.store, |s| s.recent_peers(&room, MAX_REJOIN_PEERS))
+            .unwrap_or_default();
+        for id in recent {
+            if id != self.endpoint.id() && !contacts.iter().any(|p| p.id == id) {
+                contacts.push(EndpointAddr::new(id));
+            }
+        }
+        contacts
+    }
+
+    /// Show what was saved on this device before anything arrives
+    async fn emit_history(&mut self, room: RoomId) {
+        let messages = with_store(&self.store, |s| s.recent_messages(&room, HISTORY_LIMIT))
+            .unwrap_or_default();
+        let names = with_store(&self.store, |s| s.names(&room)).unwrap_or_default();
+        if !messages.is_empty() || !names.is_empty() {
+            let history = Event::History {
+                room,
+                messages,
+                names,
+            };
+            emit(&mut self.out, history).await;
+        }
+    }
+
     async fn shutdown(mut self) {
+        // Kept until the goodbyes are out, because dropping a room's sender
+        // leaves its topic
         let mut leaving = Vec::new();
-        for (room, state) in self.rooms.drain() {
+        for (room, mut state) in self.rooms.drain() {
+            state.stop().await;
             let bye = protocol::messages::encode(
                 self.endpoint.secret_key(),
                 &state.key,
@@ -709,9 +835,7 @@ impl Node {
         if !leaving.is_empty() {
             tokio::time::sleep(BYE_GRACE).await;
         }
-        for state in leaving {
-            state.task.abort();
-        }
+        drop(leaving);
         // Closes the endpoint gracefully, telling peers that current user has left
         let _ = self.router.shutdown().await;
         // Flushes history to disk
@@ -747,6 +871,11 @@ struct RoomCtx {
     author: AuthorId,
     blobs: BlobStore,
     pending: HashSet<Hash>,
+    presence: Presence,
+    links: Links,
+    /// Tells the redialer whether we have any direct connection here
+    connected: watch::Sender<bool>,
+    timing: Timing,
     store: SharedStore,
     out: mpsc::Sender<Event>,
 }
@@ -761,7 +890,13 @@ impl RoomCtx {
             .ok()
     }
 
-    async fn announce(&self) {
+    /// Say hello to the whole room, and plan the next heartbeat
+    async fn announce(&mut self) {
+        self.presence
+            .announce_in(jitter(self.timing.heartbeat), Instant::now());
+        if !*self.connected.borrow() {
+            return; // Nobody to hear it. The first connection triggers one.
+        }
         if let Some(hello) = self.hello()
             && let Err(e) = self.sender.broadcast(hello).await
         {
@@ -780,11 +915,32 @@ impl RoomCtx {
         }
     }
 
-    async fn on_gossip(&self, event: Result<GossipEvent, ApiError>) -> Option<Event> {
+    /// Introduce ourselves soon, because someone may not know we are here
+    fn announce_soon(&mut self) {
+        let delay = self.timing.introduce_within.mul_f64(rand::random::<f64>());
+        self.presence.announce_within(delay, Instant::now());
+    }
+
+    fn expire_members(&mut self) -> Vec<Event> {
+        let room = self.topic;
+        let connected = self.links.in_room(room);
+        self.presence
+            .expire(Instant::now(), |id| connected.contains(id))
+            .into_iter()
+            .map(|id| Event::MemberTimedOut { room, id })
+            .collect()
+    }
+
+    async fn on_gossip(&mut self, event: Result<GossipEvent, ApiError>) -> Option<Event> {
         let room = self.topic;
         match event {
             Ok(GossipEvent::NeighborUp(id)) => {
-                self.announce().await;
+                self.links.up(room, id);
+                if self.connected.send_replace(true) {
+                    self.announce_soon();
+                } else {
+                    self.announce().await;
+                }
                 with_store(&self.store, |s| s.touch_peer(&room, &id));
                 // Catch up with them (and they with us) on anything missed
                 // while either side was offline.
@@ -793,7 +949,12 @@ impl RoomCtx {
                 }
                 Some(Event::NeighborUp { room, id })
             }
-            Ok(GossipEvent::NeighborDown(id)) => Some(Event::NeighborDown { room, id }),
+            Ok(GossipEvent::NeighborDown(id)) => {
+                self.links.down(room, id);
+                self.connected
+                    .send_replace(!self.links.in_room(room).is_empty());
+                Some(Event::NeighborDown { room, id })
+            }
             Ok(GossipEvent::Received(msg)) => {
                 match protocol::messages::decode(&self.key, &room, &msg.content) {
                     Ok(incoming) => self.ingest(incoming, true),
@@ -845,7 +1006,7 @@ impl RoomCtx {
         }
     }
 
-    async fn backfill(&self) -> Vec<Event> {
+    async fn backfill(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
         let entries = match self.doc.get_many(Query::all()).await {
             Ok(entries) => entries,
@@ -864,14 +1025,14 @@ impl RoomCtx {
         events
     }
 
-    async fn import(&self, entry: &Entry) -> Option<Event> {
+    async fn import(&mut self, entry: &Entry) -> Option<Event> {
         if !is_importable(entry) {
             return None;
         }
         self.import_content(entry.content_hash()).await
     }
 
-    async fn import_content(&self, hash: Hash) -> Option<Event> {
+    async fn import_content(&mut self, hash: Hash) -> Option<Event> {
         let bytes = match self.blobs.get_bytes(hash).await {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -888,38 +1049,70 @@ impl RoomCtx {
         }
     }
 
-    fn ingest(&self, incoming: Incoming, live: bool) -> Option<Event> {
+    /// A live hello: someone is online, whether new or still here
+    fn on_hello(&mut self, id: EndpointId, name: String, sent_at_ms: u64) -> Option<Event> {
+        let room = self.topic;
+        if id == self.me {
+            return None;
+        }
+        match self.presence.hello(id, &name, sent_at_ms, Instant::now()) {
+            Hello::Unchanged | Hello::Stale => return None,
+            // If we don't know them, they may not know us.
+            Hello::Joined => self.announce_soon(),
+            Hello::Renamed => {}
+        }
+        with_store(&self.store, |s| s.set_name(&room, &id, &name));
+        Some(Event::Member { room, id, name })
+    }
+
+    fn ingest(&mut self, incoming: Incoming, live: bool) -> Option<Event> {
         let room = self.topic;
         let Incoming { from, envelope } = incoming;
         let sent_at = envelope.sent_at();
         let (text, mentions, action) = match envelope.payload {
             Payload::Hello { name } => {
                 let name = sanitize_name(&name);
-                with_store(&self.store, |s| s.set_name(&room, &from, &name));
-                return Some(if live {
-                    Event::Member {
-                        room,
-                        id: from,
-                        name,
-                    }
+                return if live {
+                    self.on_hello(from, name, envelope.sent_at_ms)
                 } else {
-                    Event::Name {
+                    with_store(&self.store, |s| s.set_name(&room, &from, &name));
+                    Some(Event::Name {
                         room,
                         id: from,
                         name,
-                    }
-                });
+                    })
+                };
             }
             // A goodbye only means something while it's happening.
-            Payload::Bye => return live.then_some(Event::MemberLeft { room, id: from }),
+            Payload::Bye => {
+                let left = live
+                    && self
+                        .presence
+                        .goodbye(from, envelope.sent_at_ms, Instant::now());
+                return left.then_some(Event::MemberLeft { room, id: from });
+            }
             Payload::Chat { text, mentions } => (text, mentions, false),
             Payload::Action { text, mentions } => (text, mentions, true),
         };
+        if live {
+            self.presence.heard_from(&from, Instant::now());
+        }
         let message = chat_message(envelope.id, from, text, mentions, action, sent_at);
         // If the database is unavailable, still show it.
         let new = with_store(&self.store, |s| s.insert_message(&room, &message)).unwrap_or(true);
         new.then_some(Event::Message { room, message })
     }
+}
+
+/// Drop IP addresses if there is a relay to reach them through. It keeps
+/// invites short, other members' addresses out of them, and relays rarely
+/// change while IP addresses do.
+fn without_ip_if_relayed(mut addr: EndpointAddr) -> EndpointAddr {
+    let is_relay = |a: &TransportAddr| matches!(a, TransportAddr::Relay(_));
+    if addr.addrs.iter().any(is_relay) {
+        addr.addrs.retain(is_relay);
+    }
+    addr
 }
 
 fn is_importable(entry: &Entry) -> bool {
@@ -943,6 +1136,14 @@ async fn room_loop(
         }
     }
     let mut history_open = true;
+    // Often enough that nobody is listed much longer than the timeout
+    let mut expiry = tokio::time::interval(
+        ctx.timing
+            .member_timeout
+            .mul_f64(0.1)
+            .max(Duration::from_millis(10)), // zero would panic
+    );
+    expiry.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         let events = tokio::select! {
             event = gossip.next() => match event {
@@ -956,6 +1157,11 @@ async fn room_loop(
                 history_open = false;
                 Vec::new()
             },
+            () = tokio::time::sleep_until(ctx.presence.next_announcement()) => {
+                ctx.announce().await;
+                Vec::new()
+            }
+            _ = expiry.tick() => ctx.expire_members(),
         };
         for event in events {
             if ctx.out.send(event).await.is_err() {

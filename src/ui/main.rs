@@ -48,9 +48,9 @@ pub fn view<'a>(app: &'a App, me: &'a EndpointId) -> Element<'a, Message> {
     .into()
 }
 
-// ---------------------------------------------------------------------------
+//
 // Sidebar
-// ---------------------------------------------------------------------------
+//
 
 fn sidebar<'a>(app: &'a App, me: &EndpointId) -> Element<'a, Message> {
     // Status dot and current nickname
